@@ -105,34 +105,34 @@ class GraphNode {
 
   factory GraphNode.fromMap(Map<dynamic, dynamic> map) {
     return GraphNode(
-      id: map['id'],
-      name: map['name'],
+      id: map['id']?.toString() ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      name: map['name']?.toString() ?? '',
       position: Offset(
-        (map['position']['dx'] as num).toDouble(),
-        (map['position']['dy'] as num).toDouble(),
+        (map['position']?['dx'] as num?)?.toDouble() ?? 0.0,
+        (map['position']?['dy'] as num?)?.toDouble() ?? 0.0,
       ),
       size: Size(
-        (map['size']['width'] as num).toDouble(),
-        (map['size']['height'] as num).toDouble(),
+        (map['size']?['width'] as num?)?.toDouble() ?? defaultNodeSize.width,
+        (map['size']?['height'] as num?)?.toDouble() ?? defaultNodeSize.height,
       ),
       oldSize: map['oldSize'] != null
           ? Size(
-              (map['oldSize']['width'] as num).toDouble(),
-              (map['oldSize']['height'] as num).toDouble(),
+              (map['oldSize']['width'] as num?)?.toDouble() ?? defaultNodeSize.width,
+              (map['oldSize']['height'] as num?)?.toDouble() ?? defaultNodeSize.height,
             )
           : null,
-      parentId: map['parentId'],
+      parentId: map['parentId']?.toString(),
       isCollapsed: map['isCollapsed'] ?? false,
       isContainer: map['isContainer'] ?? false,
       icon: map['icon'] != null
           ? IconData(
-              map['icon']['codePoint'] as int,
-              fontFamily: map['icon']['fontFamily'] as String?,
-              fontPackage: map['icon']['fontPackage'] as String?,
+              (map['icon']['codePoint'] as num?)?.toInt() ?? 0,
+              fontFamily: map['icon']['fontFamily']?.toString(),
+              fontPackage: map['icon']['fontPackage']?.toString(),
             )
           : null,
-      iconAssetPath: map['iconAssetPath'] as String?,
-      color: map['color'] != null ? Color(map['color'] as int) : Colors.grey,
+      iconAssetPath: map['iconAssetPath']?.toString(),
+      color: map['color'] != null ? Color((map['color'] as num).toInt()) : Colors.grey,
       borderStyle: map['borderStyle'] != null
           ? BorderStyleType.values.firstWhere(
               (e) => e.name == map['borderStyle'],
@@ -199,12 +199,12 @@ class GraphEdge {
 
   factory GraphEdge.fromMap(Map<dynamic, dynamic> map) {
     return GraphEdge(
-      id: map['id'],
-      sourceId: map['sourceId'],
-      targetId: map['targetId'],
-      label: map['label'],
+      id: map['id']?.toString() ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      sourceId: map['sourceId']?.toString() ?? '',
+      targetId: map['targetId']?.toString() ?? '',
+      label: map['label']?.toString(),
       color: map['color'] != null
-          ? Color(map['color'] as int)
+          ? Color((map['color'] as num).toInt())
           : Colors.blueGrey,
       borderStyle: map['borderStyle'] != null
           ? BorderStyleType.values.firstWhere(

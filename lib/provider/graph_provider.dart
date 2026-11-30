@@ -41,6 +41,88 @@ class GraphProvider extends ChangeNotifier {
   String? _hoveredNodeId;
 
   // ==========================================
+  // UTENTE E AUTH
+  // ==========================================
+  User? _user;
+  bool _isPro = false;
+  List<Map<String, dynamic>> _userDiagrams = [];
+
+  bool _isLoadingDiagrams = false;
+
+  User? get user => _user;
+  bool get isPro => _isPro;
+  List<Map<String, dynamic>> get userDiagrams => _userDiagrams;
+  bool get isLoadingDiagrams => _isLoadingDiagrams;
+
+  Future<void> initializeUser() async {
+    _user = SupabaseService.currentUser;
+    if (_user != null) {
+      _isLoadingDiagrams = true;
+      notifyListeners();
+      await Future.wait([
+        _checkProStatus(),
+        fetchUserDiagrams(),
+      ]);
+      _isLoadingDiagrams = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _checkProStatus() async {
+    _isPro = await SupabaseService.isProUser();
+    notifyListeners();
+  }
+
+  Future<void> fetchUserDiagrams() async {
+    if (_user == null) return;
+    try {
+      final response = await SupabaseService.client
+          .from('shared_graphs')
+          .select('id, data, updated_at')
+          .eq('user_id', _user!.id)
+          .order('updated_at', ascending: false);
+      _userDiagrams = List<Map<String, dynamic>>.from(response);
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Error fetching diagrams: $e');
+    }
+  }
+
+  Future<void> login(String email, String password) async {
+    await SupabaseService.signIn(email, password);
+    await initializeUser();
+  }
+
+  Future<void> logout() async {
+    await SupabaseService.signOut();
+    _user = null;
+    _isPro = false;
+    _userDiagrams = [];
+    _currentGraphId = null;
+    notifyListeners();
+  }
+
+  bool get canCreateMoreDiagrams {
+    if (_isLoadingDiagrams) return false;
+    if (_isPro) return true;
+    return _userDiagrams.length < 1;
+  }
+
+  Future<void> createNewDiagram() async {
+    _nodes.clear();
+    _edges.clear();
+    _nodesMap.clear();
+    _currentGraphId = DateTime.now().millisecondsSinceEpoch.toString();
+    _selectionNodes.clear();
+    _selectedEdges.clear();
+    _invalidateCache();
+    notifyListeners();
+
+    await _saveToDatabase();
+    _setupRealtime(_currentGraphId!);
+  }
+
+  // ==========================================
   // APPUNTI (CLIPBOARD)
   // ==========================================
   List<GraphNode> _clipboardNodes = [];
@@ -113,7 +195,7 @@ class GraphProvider extends ChangeNotifier {
     );
   }
 
-  void _broadcastGraphUpdate() {
+  void _broadcastGraphUpdate() async {
     if (_channel == null || _isIncomingUpdate) return;
     _channel!.sendBroadcastMessage(
       event: 'graph_update',
@@ -122,22 +204,56 @@ class GraphProvider extends ChangeNotifier {
         'edges': _edges.map((e) => e.toMap()).toList(),
       },
     );
-    _saveToDatabase();
+    try {
+      await _saveToDatabase();
+    } catch (e) {
+      // Quietly log background save errors
+      debugPrint('Background save failed: $e');
+    }
   }
 
   Future<void> _saveToDatabase() async {
-    if (_currentGraphId == null) return;
+    if (_currentGraphId == null || _user == null) return;
+    
+    // Check if it's a new diagram (not already in user's list)
+    final bool isAlreadyInList = _userDiagrams.any((d) => d['id'] == _currentGraphId);
+    final bool isNew = !isAlreadyInList;
+    
+    // If user is FREE and trying to save a NEW diagram when they already have 1 or more
+    if (!_isPro && isNew && _userDiagrams.length >= 1) {
+      debugPrint('Save restricted: Free user reached limit');
+      return;
+    }
+    
     try {
-      await SupabaseService.client.from('shared_graphs').upsert({
+      final data = {
         'id': _currentGraphId,
+        'user_id': _user!.id,
         'data': {
           'nodes': _nodes.map((n) => n.toMap()).toList(),
           'edges': _edges.map((e) => e.toMap()).toList(),
         },
         'updated_at': DateTime.now().toIso8601String(),
-      });
+      };
+
+      if (isAlreadyInList) {
+        // Use update for existing graphs to avoid triggering "insert" limits in some DB configurations
+        await SupabaseService.client
+            .from('shared_graphs')
+            .update(data)
+            .eq('id', _currentGraphId!);
+        // Optional: refresh local list if needed, though for updates it might not be strictly necessary
+        // but it helps keeping 'updated_at' in sync.
+        await fetchUserDiagrams();
+      } else {
+        // Use upsert for new graphs
+        await SupabaseService.client.from('shared_graphs').upsert(data);
+        // Refresh the list locally so subsequent calls know it's not "new" anymore
+        await fetchUserDiagrams();
+      }
     } catch (e) {
       debugPrint('Error saving to DB: $e');
+      rethrow;
     }
   }
 
@@ -150,7 +266,6 @@ class GraphProvider extends ChangeNotifier {
       await _saveToDatabase();
       _setupRealtime(id);
 
-      // In un'app reale, useresti l'URL del sito
       return id;
     } catch (e) {
       debugPrint('Error creating share link: $e');
@@ -167,6 +282,8 @@ class GraphProvider extends ChangeNotifier {
           .single();
 
       _currentGraphId = graphId;
+      _selectionNodes.clear();
+      _selectedEdges.clear();
       _loadFromMap(response['data']);
       _setupRealtime(graphId);
     } catch (e) {
@@ -189,6 +306,8 @@ class GraphProvider extends ChangeNotifier {
     for (var e in edgesData) {
       _edges.add(GraphEdge.fromMap(e));
     }
+
+    _selectionNodes.removeWhere((id) => !_nodesMap.containsKey(id));
 
     _invalidateCache();
     notifyListeners();

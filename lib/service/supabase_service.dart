@@ -15,6 +15,36 @@ class SupabaseService {
   }
 
   static SupabaseClient get client => Supabase.instance.client;
+
+  static User? get currentUser => client.auth.currentUser;
+
+  static Future<AuthResponse> signIn(String email, String password) async {
+    return await client.auth.signInWithPassword(email: email, password: password);
+  }
+
+  static Future<AuthResponse> signUp(String email, String password) async {
+    return await client.auth.signUp(email: email, password: password);
+  }
+
+  static Future<void> signOut() async {
+    await client.auth.signOut();
+  }
+
+  static Future<bool> isProUser() async {
+    final user = currentUser;
+    if (user == null) return false;
+    
+    try {
+      final response = await client
+          .from('profiles')
+          .select('is_pro')
+          .eq('id', user.id)
+          .single();
+      return response['is_pro'] == true;
+    } catch (e) {
+      return false;
+    }
+  }
 }
 
 class UserPresence {
@@ -39,10 +69,13 @@ class UserPresence {
   };
 
   factory UserPresence.fromJson(Map<String, dynamic> json) => UserPresence(
-    id: json['id'],
-    name: json['name'],
-    color: Color(json['color']),
-    position: Offset(json['x']?.toDouble() ?? 0.0, json['y']?.toDouble() ?? 0.0),
+    id: json['id']?.toString() ?? 'unknown',
+    name: json['name']?.toString() ?? 'Unknown User',
+    color: Color((json['color'] as num?)?.toInt() ?? 0xFF000000),
+    position: Offset(
+      (json['x'] as num?)?.toDouble() ?? 0.0,
+      (json['y'] as num?)?.toDouble() ?? 0.0,
+    ),
   );
 }
 

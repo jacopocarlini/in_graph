@@ -10,6 +10,7 @@ import '../util/file_export_service.dart';
 import '../util/yaml_service.dart';
 import '../util/png_export_service.dart';
 import '../util/svg_export_service.dart';
+import 'UserAvatar.dart';
 
 class EditorToolbar extends StatelessWidget {
   const EditorToolbar({super.key});
@@ -26,7 +27,16 @@ class EditorToolbar extends StatelessWidget {
         children: [
           Align(
             alignment: Alignment.centerLeft,
-            child: _CollaboratorsList(provider: provider),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.dashboard_outlined),
+                  onPressed: () => Navigator.of(context).pop(),
+                  tooltip: 'Back to Dashboard',
+                ),
+              ],
+            ),
           ),
           Align(
             alignment: Alignment.center,
@@ -85,6 +95,8 @@ class EditorToolbar extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                _CollaboratorsList(provider: provider),
+                const SizedBox(width: 16),
                 _ShareButton(provider: provider),
                 const SizedBox(width: 8),
                 _ExportImportMenu(provider: provider),
@@ -107,97 +119,54 @@ class _CollaboratorsList extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        _UserAvatar(
+        UserAvatar(
           name: CollaborationManager.myName,
           color: CollaborationManager.myColor,
           isMe: true,
         ),
         ...users.map((u) => Padding(
               padding: const EdgeInsets.only(left: 4.0),
-              child: _UserAvatar(name: u.name, color: u.color),
+              child: UserAvatar(name: u.name, color: u.color),
             )),
       ],
     );
   }
 }
 
-class _UserAvatar extends StatelessWidget {
-  final String name;
-  final Color color;
-  final bool isMe;
-
-  const _UserAvatar({
-    required this.name,
-    required this.color,
-    this.isMe = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: isMe ? "$name (Tu)" : name,
-      child: Container(
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(color: color, width: 2),
-        ),
-        child: CircleAvatar(
-          radius: 16,
-          backgroundColor: color.withOpacity(0.2),
-          child: Text(
-            name.substring(0, 1).toUpperCase(),
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-              color: color,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ShareButton extends StatefulWidget {
+class _ShareButton extends StatelessWidget {
   final GraphProvider provider;
   const _ShareButton({required this.provider});
 
   @override
-  State<_ShareButton> createState() => _ShareButtonState();
-}
-
-class _ShareButtonState extends State<_ShareButton> {
-  bool _isLoading = false;
-
-  @override
   Widget build(BuildContext context) {
-    return _isLoading
-        ? const SizedBox(
-            width: 24,
-            height: 24,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          )
-        : FilledButton.icon(
-            onPressed: () async {
-              setState(() => _isLoading = true);
-              final id = await widget.provider.createShareLink();
-              setState(() => _isLoading = false);
+    final graphId = provider.currentGraphId;
+    if (graphId == null) return const SizedBox.shrink();
 
-              if (id != null && mounted) {
-                final link = "${Uri.base.origin}${Uri.base.path}?v=$id";
-                await Clipboard.setData(ClipboardData(text: link));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Link di condivisione copiato!')),
-                );
-              }
-            },
-            style: FilledButton.styleFrom(
-              backgroundColor: Colors.blue,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            ),
-            icon: const Icon(Icons.share, size: 18),
-            label: const Text('Condividi'),
-          );
+    // Gestione corretta dell'URL sia per Web (con/senza hash) che per altre piattaforme
+    final String baseUrl = Uri.base.toString().split('/#/').first.split('/graph/').first;
+    final shareLink = baseUrl.endsWith('/') 
+        ? '${baseUrl}#/graph/$graphId' 
+        : '$baseUrl/#/graph/$graphId';
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FilledButton.icon(
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: shareLink));
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Sharing link copied!')),
+            );
+          },
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.blue,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          ),
+          icon: const Icon(Icons.share, size: 18),
+          label: const Text('Share'),
+        ),
+      ],
+    );
   }
 }
 

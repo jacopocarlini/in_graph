@@ -35,6 +35,14 @@
    flutter run -d chrome
    ```
 
+Arrow routing uses the fast path by default. To enable obstacle-aware (heavier)
+routing, pass the compile-time environment define when running or building:
+
+```bash
+flutter run -d chrome --dart-define=HEAVY_ARROW_CALCULATION=true
+flutter build web --dart-define=HEAVY_ARROW_CALCULATION=true
+```
+
 ## 🎨 Asset Management
 
 ### SVG Icons

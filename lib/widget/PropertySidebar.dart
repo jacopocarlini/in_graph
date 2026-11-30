@@ -5,7 +5,6 @@ import '../provider/graph_provider.dart';
 import '../util/azure_icon_catalog.dart';
 import 'azure_icon_picker_dialog.dart';
 import 'node_icon.dart';
-import 'package:material_symbols_icons/symbols.dart';
 
 class PropertySidebar extends StatefulWidget {
   const PropertySidebar({Key? key}) : super(key: key);
@@ -47,7 +46,8 @@ class _PropertySidebarState extends State<PropertySidebar> {
   }
 
   Widget _buildNodeSidebar(GraphProvider provider, String nodeId) {
-    final node = provider.nodes.firstWhere((n) => n.id == nodeId);
+    final node = provider.nodesMap[nodeId];
+    if (node == null) return const SizedBox.shrink();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
