@@ -12,6 +12,11 @@ class _AStarNode {
 }
 
 class EdgeRoutingService {
+  static const bool heavyCalculationEnabled = bool.fromEnvironment(
+    'HEAVY_ARROW_CALCULATION',
+    defaultValue: false,
+  );
+
   static List<Offset> calculateOrthogonalPoints(
     Rect source,
     Rect target, {
@@ -19,6 +24,10 @@ class EdgeRoutingService {
     double margin = 20.0,
     double laneOffset = 0.0, // === NUOVO: Definisce la "corsia" parallela ===
   }) {
+    if (!heavyCalculationEnabled) {
+      return _calculateFallbackPath(source, target);
+    }
+
     final start = source.center;
     final end = target.center;
 
