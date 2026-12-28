@@ -36,8 +36,14 @@ class SvgAssetIconCatalog {
   }
 
   static Future<List<SvgAssetIconInfo>> loadDrawio() {
-    _cachedDrawio ??= _loadDrawioFromGitHub();
-    return _cachedDrawio!;
+    return _cachedDrawio ??= _loadDrawioFromGitHub().then((icons) {
+      // Download fallito: si riprova alla prossima richiesta
+      if (icons.isEmpty) {
+        _cachedDrawio = null;
+        _cachedAll = null;
+      }
+      return icons;
+    });
   }
 
   static Future<List<SvgAssetIconInfo>> loadAll({
@@ -69,7 +75,6 @@ class SvgAssetIconCatalog {
     final prettyName = _prettifyName(fileNameNoExt);
     final decodedPath = parts.map(Uri.decodeComponent).join(' ');
 
-    print(prettyName);
     return SvgAssetIconInfo(
       assetPath: normalizedPath,
       category: _capitalizeWords(category),
@@ -97,7 +102,7 @@ class SvgAssetIconCatalog {
 
     return SvgAssetIconInfo(
       assetPath: url,
-      category: '${_capitalizeWords(category)}',
+      category: _capitalizeWords(category),
       name: prettyName,
       searchText: '$prettyName $category $normalizedPath'.toLowerCase(),
     );

@@ -23,7 +23,7 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
           color: Colors.grey.shade50,
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withOpacity(0.1),
+              color: Colors.black.withValues(alpha: 0.1),
               blurRadius: 8,
               offset: const Offset(2, 0),
             ),
@@ -45,13 +45,33 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
       );
     }
 
-    // Ascoltiamo i cambiamenti del provider (nodi aggiunti, mossi, selezionati)
-    final provider = context.watch<GraphProvider>();
+    // Ricostruiamo solo se cambia ciò che l'albero mostra: spostare un nodo
+    // notifica a ogni movimento del mouse ma qui non ha effetti.
+    final provider = context.read<GraphProvider>();
+    context.select<GraphProvider, Object>(
+      (p) => [
+        for (final n in p.nodes)
+          (
+            n.id,
+            n.name,
+            n.parentId,
+            n.isCollapsed,
+            n.icon,
+            n.iconAssetPath,
+            n.color,
+          ),
+      ],
+    );
+    final selection = context.select<GraphProvider, Set<String>>(
+      (p) => p.selection.toSet(),
+    );
 
-    // Prendiamo solo i nodi "Radice", ovvero quelli che non hanno nessun padre (parentId == null)
-    final rootNodes = provider.nodes
-        .where((node) => node.parentId == null)
-        .toList();
+    // Figli raggruppati per padre; i nodi radice hanno chiave null
+    final childrenOf = <String?, List<GraphNode>>{};
+    for (final node in provider.nodes) {
+      (childrenOf[node.parentId] ??= []).add(node);
+    }
+    final rootNodes = childrenOf[null] ?? const <GraphNode>[];
 
     return Container(
       width: 260, // Larghezza della sidebar laterale
@@ -59,7 +79,7 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
         color: Colors.grey.shade50,
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.1),
+            color: Colors.black.withValues(alpha: 0.1),
             blurRadius: 8,
             offset: const Offset(2, 0),
           ),
@@ -117,7 +137,13 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
                     itemCount: rootNodes.length,
                     itemBuilder: (context, index) {
                       // Avviamo la renderizzazione ricorsiva partendo dal livello 0 (Root)
-                      return _buildTreeItem(rootNodes[index], 0, provider);
+                      return _buildTreeItem(
+                        rootNodes[index],
+                        0,
+                        provider,
+                        childrenOf,
+                        selection,
+                      );
                     },
                   ),
           ),
@@ -127,13 +153,15 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
   }
 
   // METODO RICORSIVO: Disegna il nodo corrente e richiama se stesso per i suoi figli
-  Widget _buildTreeItem(GraphNode node, int depth, GraphProvider provider) {
-    final isSelected = provider.selection.contains(node.id);
-
-    // Cerchiamo tutti i nodi che hanno come parentId l'id del nodo corrente
-    final children = provider.nodes
-        .where((n) => n.parentId == node.id)
-        .toList();
+  Widget _buildTreeItem(
+    GraphNode node,
+    int depth,
+    GraphProvider provider,
+    Map<String?, List<GraphNode>> childrenOf,
+    Set<String> selection,
+  ) {
+    final isSelected = selection.contains(node.id);
+    final children = childrenOf[node.id] ?? const <GraphNode>[];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -147,7 +175,7 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
           child: Container(
             // Colore di sfondo se selezionato
             color: isSelected
-                ? Colors.blue.withOpacity(0.08)
+                ? Colors.blue.withValues(alpha: 0.08)
                 : Colors.transparent,
             padding: EdgeInsets.only(
               // INDENTAZIONE DINAMICA: Più è profondo il nodo, più spazio lasciamo a sinistra
@@ -181,7 +209,9 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
                 NodeIcon(
                   materialIcon:
                       node.icon ??
-                      (node.isContainer
+                      (node.isTable
+                          ? Icons.table_chart_outlined
+                          : node.isContainer
                           ? (node.isCollapsed
                                 ? Icons.folder_rounded
                                 : Icons.folder_open_rounded)
@@ -196,7 +226,11 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
                 Expanded(
                   child: Text(
                     node.name.trim().isEmpty
-                        ? (node.isContainer ? 'Container' : 'Node')
+                        ? (node.isTable
+                              ? 'Table'
+                              : node.isContainer
+                              ? 'Container'
+                              : 'Node')
                         : node.name,
                     style: TextStyle(
                       fontSize: 13,
@@ -217,9 +251,8 @@ class _GraphTreeSidebarState extends State<GraphTreeSidebar> {
         // SEZIONE RICORSIVA: Se l'elemento è un container, NON è collassato e ha dei figli,
         // mappiamo i suoi figli eseguendo nuovamente questa funzione con depth + 1
         if (node.isContainer && !node.isCollapsed && children.isNotEmpty)
-          ...children
-              .map((child) => _buildTreeItem(child, depth + 1, provider))
-              .toList(),
+          for (final child in children)
+            _buildTreeItem(child, depth + 1, provider, childrenOf, selection),
       ],
     );
   }

@@ -1,5 +1,10 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
 import '../model/graph_models.dart';
 import '../util/edge_routing_service.dart';
 import '../service/supabase_service.dart';
@@ -15,7 +20,13 @@ enum InteractionMode {
   creatingEdge,
 }
 
+/// Posizione di una freccia tra quelle collegate agli stessi nodi: serve a
+/// distribuirle lungo il bordo senza sovrapporle.
+typedef _EdgeSlot = ({int source, int target, int lane});
+
 class GraphProvider extends ChangeNotifier {
+  static const _uuid = Uuid();
+
   // ==========================================
   // VARIABILI DI STATO
   // ==========================================
@@ -37,6 +48,8 @@ class GraphProvider extends ChangeNotifier {
   String? _draftEdgeSourceId;
   Offset? _draftEdgeTarget;
   Alignment? _activeResizeHandle;
+  Rect _resizeStartRect = Rect.zero;
+  Offset _resizeDelta = Offset.zero;
   String? _interactingNodeId;
   String? _hoveredNodeId;
 
@@ -45,6 +58,7 @@ class GraphProvider extends ChangeNotifier {
   // ==========================================
   List<GraphNode> _clipboardNodes = [];
   List<GraphEdge> _clipboardEdges = [];
+  int _pasteCount = 0;
 
   // ==========================================
   // COLLABORAZIONE
@@ -52,105 +66,124 @@ class GraphProvider extends ChangeNotifier {
   String? _currentGraphId;
   RealtimeChannel? _channel;
   final Map<String, UserPresence> _remoteUsers = {};
-  bool _isIncomingUpdate = false;
+
+  static const _broadcastInterval = Duration(milliseconds: 100);
+  static const _cursorInterval = Duration(milliseconds: 50);
+  static const _saveInterval = Duration(milliseconds: 800);
+  Timer? _broadcastTimer;
+  Timer? _cursorTimer;
+  Timer? _saveTimer;
+  Offset? _pendingCursor;
+  bool _isDisposed = false;
 
   Map<String, UserPresence> get remoteUsers => _remoteUsers;
   String? get currentGraphId => _currentGraphId;
 
   void _setupRealtime(String graphId) {
-    _channel?.unsubscribe();
-    _channel = SupabaseService.client.channel('graph_$graphId');
+    final previous = _channel;
+    if (previous != null) SupabaseService.client.removeChannel(previous);
 
-    _channel!
+    final channel = SupabaseService.client.channel('graph_$graphId');
+    _channel = channel;
+
+    channel
         .onBroadcast(
-            event: 'cursor',
-            callback: (payload) {
-              final presence = UserPresence.fromJson(payload);
-              if (presence.id != CollaborationManager.myId) {
-                _remoteUsers[presence.id] = presence;
-                notifyListeners();
-              }
-            })
-        .onBroadcast(
-            event: 'graph_update',
-            callback: (payload) {
-              _isIncomingUpdate = true;
-              _loadFromMap(payload);
-              _isIncomingUpdate = false;
-            })
-        .onPresenceSync((payload) {
-          // Gestione utenti online
-          final presenceStates = _channel!.presenceState();
-          // Pulisci utenti non più presenti
-          final activeIds = presenceStates
-              .expand((e) => e.presences)
-              .map((e) => e.payload['id'] as String)
-              .toSet();
-          _remoteUsers.removeWhere((key, value) => !activeIds.contains(key));
+          event: 'cursor',
+          callback: (payload) {
+            final presence = UserPresence.fromJson(payload);
+            if (presence.id == CollaborationManager.myId) return;
+            _remoteUsers[presence.id] = presence;
+            notifyListeners();
+          },
+        )
+        .onBroadcast(event: 'graph_update', callback: applyRemoteGraph)
+        .onPresenceSync((_) {
+          final online = {
+            for (final state in channel.presenceState())
+              for (final presence in state.presences)
+                if (presence.payload['id'] != CollaborationManager.myId)
+                  presence.payload['id'] as String: presence.payload,
+          };
+          _remoteUsers.removeWhere((id, _) => !online.containsKey(id));
+          online.forEach((id, payload) {
+            _remoteUsers.putIfAbsent(id, () => UserPresence.fromJson(payload));
+          });
           notifyListeners();
         })
         .subscribe((status, [error]) async {
-      if (status == RealtimeSubscribeStatus.subscribed) {
-        await _channel!.track({
-          'id': CollaborationManager.myId,
-          'name': CollaborationManager.myName,
-          'color': CollaborationManager.myColor.toARGB32(),
+          if (status == RealtimeSubscribeStatus.subscribed) {
+            await channel.track({
+              'id': CollaborationManager.myId,
+              'name': CollaborationManager.myName,
+              'color': CollaborationManager.myColor.toARGB32(),
+            });
+          }
         });
-      }
-    });
   }
 
   void broadcastCursor(Offset position) {
     if (_channel == null) return;
-    _channel!.sendBroadcastMessage(
-      event: 'cursor',
-      payload: UserPresence(
-        id: CollaborationManager.myId,
-        name: CollaborationManager.myName,
-        color: CollaborationManager.myColor,
-        position: position,
-      ).toJson(),
-    );
+    _pendingCursor = position;
+    _cursorTimer ??= Timer(_cursorInterval, () {
+      _cursorTimer = null;
+      _channel?.sendBroadcastMessage(
+        event: 'cursor',
+        payload: UserPresence(
+          id: CollaborationManager.myId,
+          name: CollaborationManager.myName,
+          color: CollaborationManager.myColor,
+          position: _pendingCursor!,
+        ).toJson(),
+      );
+    });
   }
 
-  void _broadcastGraphUpdate() {
-    if (_channel == null || _isIncomingUpdate) return;
-    _channel!.sendBroadcastMessage(
-      event: 'graph_update',
-      payload: {
-        'nodes': _nodes.map((n) => n.toMap()).toList(),
-        'edges': _edges.map((e) => e.toMap()).toList(),
-      },
-    );
-    _saveToDatabase();
+  Map<String, dynamic> _toMap() => {
+    'nodes': _nodes.map((n) => n.toMap()).toList(),
+    'edges': _edges.map((e) => e.toMap()).toList(),
+  };
+
+  /// Raggruppa le modifiche ravvicinate: durante un drag arrivano decine di
+  /// eventi al secondo e ognuno invierebbe e salverebbe l'intero grafo.
+  void _scheduleSync() {
+    if (_channel == null) return;
+    _broadcastTimer ??= Timer(_broadcastInterval, _flushBroadcast);
+    _saveTimer ??= Timer(_saveInterval, _flushSave);
   }
 
-  Future<void> _saveToDatabase() async {
-    if (_currentGraphId == null) return;
+  void _flushBroadcast() {
+    if (_broadcastTimer == null) return;
+    _broadcastTimer!.cancel();
+    _broadcastTimer = null;
+    _channel?.sendBroadcastMessage(event: 'graph_update', payload: _toMap());
+  }
+
+  Future<void> _flushSave() async {
+    if (_saveTimer == null) return;
+    _saveTimer!.cancel();
+    _saveTimer = null;
     try {
-      await SupabaseService.client.from('shared_graphs').upsert({
-        'id': _currentGraphId,
-        'data': {
-          'nodes': _nodes.map((n) => n.toMap()).toList(),
-          'edges': _edges.map((e) => e.toMap()).toList(),
-        },
-        'updated_at': DateTime.now().toIso8601String(),
-      });
+      await _writeToDatabase(_currentGraphId!);
     } catch (e) {
       debugPrint('Error saving to DB: $e');
     }
   }
 
+  Future<void> _writeToDatabase(String graphId) =>
+      SupabaseService.client.from('shared_graphs').upsert({
+        'id': graphId,
+        'data': _toMap(),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+
+  /// Ritorna l'id del grafo condiviso, oppure null se il salvataggio fallisce.
   Future<String?> createShareLink() async {
     try {
-      final id = _currentGraphId ??
-          DateTime.now().millisecondsSinceEpoch.toString();
+      final id = _currentGraphId ?? _uuid.v4();
+      await _writeToDatabase(id);
+      if (_isDisposed) return null;
       _currentGraphId = id;
-
-      await _saveToDatabase();
-      _setupRealtime(id);
-
-      // In un'app reale, useresti l'URL del sito
+      if (_channel == null) _setupRealtime(id);
       return id;
     } catch (e) {
       debugPrint('Error creating share link: $e');
@@ -158,53 +191,167 @@ class GraphProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> loadGraph(String graphId) async {
+  /// Ritorna false se il grafo non esiste o non è raggiungibile.
+  Future<bool> loadGraph(String graphId) async {
     try {
       final response = await SupabaseService.client
           .from('shared_graphs')
           .select('data')
           .eq('id', graphId)
           .single();
+      if (_isDisposed) return false;
 
+      applyRemoteGraph(response['data'] as Map);
       _currentGraphId = graphId;
-      _loadFromMap(response['data']);
       _setupRealtime(graphId);
+      return true;
     } catch (e) {
       debugPrint('Error loading graph: $e');
+      return false;
     }
   }
 
-  void _loadFromMap(Map<dynamic, dynamic> data) {
-    final List<dynamic> nodesData = data['nodes'] ?? [];
-    final List<dynamic> edgesData = data['edges'] ?? [];
+  /// Sostituisce il grafo con quello ricevuto, senza ritrasmetterlo.
+  void applyRemoteGraph(Map<dynamic, dynamic> data) {
+    // Le modifiche locali in attesa vanno inviate prima di essere sovrascritte.
+    _flushBroadcast();
 
-    _nodes.clear();
-    _edges.clear();
-
-    for (var n in nodesData) {
-      _nodes.add(GraphNode.fromMap(n));
-    }
-    _nodesMap = {for (var n in _nodes) n.id: n};
-
-    for (var e in edgesData) {
-      _edges.add(GraphEdge.fromMap(e));
-    }
-
-    _invalidateCache();
+    // Il parsing avviene prima della sostituzione: dati malformati non devono
+    // svuotare il grafo corrente.
+    final nodes = [
+      for (final n in data['nodes'] as List? ?? const [])
+        GraphNode.fromMap(n as Map),
+    ];
+    final edges = [
+      for (final e in data['edges'] as List? ?? const [])
+        GraphEdge.fromMap(e as Map),
+    ];
+    _replaceGraph(nodes, edges);
     notifyListeners();
+  }
+
+  void _replaceGraph(List<GraphNode> nodes, List<GraphEdge> edges) {
+    _nodes
+      ..clear()
+      ..addAll(nodes);
+    _edges
+      ..clear()
+      ..addAll(edges);
+    _nodesMap = {for (final n in _nodes) n.id: n};
+    _removeInvalidParents();
+    _invalidateCache();
+    _pruneSelection();
+  }
+
+  /// Rimuove i riferimenti a padri inesistenti e i cicli (A in B, B in A).
+  void _removeInvalidParents() {
+    for (int i = 0; i < _nodes.length; i++) {
+      final node = _nodes[i];
+      if (node.parentId == null) continue;
+      if (!_nodesMap.containsKey(node.parentId) ||
+          _ancestorsOf(node.id).any((a) => a.parentId == node.id) ||
+          node.parentId == node.id) {
+        _replaceNodeAt(i, node.copyWith(clearParent: true));
+      }
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_isDisposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _flushBroadcast();
+    _flushSave();
+    _isDisposed = true;
+    _cursorTimer?.cancel();
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) SupabaseService.client.removeChannel(channel);
+    canvasFocusNode.dispose();
+    super.dispose();
   }
 
   // ==========================================
   // CACHE E OTTIMIZZAZIONI
   // ==========================================
   List<AggregatedEdge>? _cachedAggregatedEdges;
+  List<GraphNode>? _cachedVisibleNodes;
+  ({Set<String> nodes, Set<String> edges})? _cachedExplorer;
+  final Map<String, _EdgeSlot> _edgeSlots = {};
+  final Map<String, int> _portCounts = {};
   final Map<String, List<Offset>> _edgePathCache = {};
 
   void _invalidateCache({bool pathsOnly = false}) {
     _edgePathCache.clear();
+    _cachedVisibleNodes = null;
     if (!pathsOnly) {
       _cachedAggregatedEdges = null;
+      _cachedExplorer = null;
     }
+  }
+
+  void _replaceNodeAt(int index, GraphNode node) {
+    _nodes[index] = node;
+    _nodesMap[node.id] = node;
+    _cachedVisibleNodes = null;
+  }
+
+  /// Applica [change] al nodo e notifica. Ritorna senza effetti se non esiste.
+  void _updateNode(
+    String id,
+    GraphNode Function(GraphNode node) change, {
+    bool affectsPaths = false,
+  }) {
+    final index = _nodes.indexWhere((n) => n.id == id);
+    if (index == -1) return;
+    _replaceNodeAt(index, change(_nodes[index]));
+    if (affectsPaths) _invalidateCache(pathsOnly: true);
+    _notifyAndBroadcast();
+  }
+
+  /// Antenati del nodo, dal padre in su. Si ferma se incontra un ciclo.
+  Iterable<GraphNode> _ancestorsOf(String nodeId) sync* {
+    final visited = {nodeId};
+    var parentId = _nodesMap[nodeId]?.parentId;
+    while (parentId != null && visited.add(parentId)) {
+      final parent = _nodesMap[parentId];
+      if (parent == null) return;
+      yield parent;
+      parentId = parent.parentId;
+    }
+  }
+
+  Set<String> _withDescendants(Iterable<String> ids) {
+    final children = <String, List<String>>{};
+    for (final node in _nodes) {
+      final parentId = node.parentId;
+      if (parentId != null) (children[parentId] ??= []).add(node.id);
+    }
+
+    final result = <String>{};
+    final pending = [...ids];
+    while (pending.isNotEmpty) {
+      final id = pending.removeLast();
+      if (result.add(id)) pending.addAll(children[id] ?? const []);
+    }
+    return result;
+  }
+
+  /// Tutti i nodi delle gerarchie a cui appartengono [ids].
+  Set<String> hierarchyOf(Iterable<String> ids) =>
+      _withDescendants(ids.map((id) => _ancestorsOf(id).lastOrNull?.id ?? id));
+
+  /// Porta i nodi in fondo alla lista, cioè in primo piano.
+  void _bringToFront(Set<String> ids) {
+    final front = _nodes.where((n) => ids.contains(n.id)).toList();
+    if (front.isEmpty) return;
+    _nodes
+      ..removeWhere((n) => ids.contains(n.id))
+      ..addAll(front);
+    _invalidateCache(pathsOnly: true);
   }
 
   bool get _isInteracting =>
@@ -216,6 +363,9 @@ class GraphProvider extends ChangeNotifier {
   /// GlobalKey usata dal GraphCanvas per identificare il RepaintBoundary del canvas.
   /// La toolbar la usa per catturare il PNG dell'intero grafo.
   final GlobalKey canvasBoundaryKey = GlobalKey();
+
+  /// Focus del canvas: le scorciatoie sono attive solo quando lo possiede.
+  final FocusNode canvasFocusNode = FocusNode(debugLabel: 'GraphCanvas');
 
   // Controlla se la telecamera può muoversi: solo se il tool attivo è il PAN
   bool get canPanCanvas => _activeTool == ToolType.pan;
@@ -265,7 +415,7 @@ class GraphProvider extends ChangeNotifier {
 
   void _notifyAndBroadcast() {
     notifyListeners();
-    _broadcastGraphUpdate();
+    _scheduleSync();
   }
 
   // ==========================================
@@ -275,9 +425,8 @@ class GraphProvider extends ChangeNotifier {
     _activeTool = tool;
     _draftEdgeSourceId = null;
     _draftEdgeTarget = null;
-    _invalidateCache();
+    _setHoveredNode(null);
     clearSelection();
-    notifyListeners();
   }
 
   void setZoomScale(double zoomScale) {
@@ -290,7 +439,9 @@ class GraphProvider extends ChangeNotifier {
     _currentPosition = position;
     final hoverChanged = _updateHoverState(position);
     final shouldUpdateGhost =
-        _activeTool == ToolType.node || _activeTool == ToolType.container;
+        _activeTool == ToolType.node ||
+        _activeTool == ToolType.container ||
+        _activeTool == ToolType.table;
 
     if (hoverChanged || shouldUpdateGhost) {
       notifyListeners();
@@ -299,17 +450,16 @@ class GraphProvider extends ChangeNotifier {
 
   bool _updateHoverState(Offset position) {
     // Gestione Hover per il tool Edge o Explorer
-    if (_activeTool == ToolType.edge || _activeTool == ToolType.explorer) {
-      final hitNode = _hitTestNodes(position);
-      if (_hoveredNodeId != hitNode?.id) {
-        _hoveredNodeId = hitNode?.id;
-        return true;
-      }
-    } else if (_hoveredNodeId != null) {
-      _hoveredNodeId = null;
-      return true;
-    }
-    return false;
+    final tracksHover =
+        _activeTool == ToolType.edge || _activeTool == ToolType.explorer;
+    return _setHoveredNode(tracksHover ? _hitTestNodes(position)?.id : null);
+  }
+
+  bool _setHoveredNode(String? id) {
+    if (_hoveredNodeId == id) return false;
+    _hoveredNodeId = id;
+    _cachedExplorer = null;
+    return true;
   }
 
   // ==========================================
@@ -325,8 +475,15 @@ class GraphProvider extends ChangeNotifier {
   void clearSelection() {
     _selectionNodes.clear();
     _selectedEdges.clear();
-    _invalidateCache();
     notifyListeners();
+  }
+
+  /// Toglie dalla selezione gli elementi che non esistono o non si vedono più.
+  void _pruneSelection() {
+    final visibleIds = visibleNodes.map((n) => n.id).toSet();
+    final edgeIds = getAggregatedEdges().map((e) => e.id).toSet();
+    _selectionNodes = _selectionNodes.where(visibleIds.contains).toList();
+    _selectedEdges = _selectedEdges.where(edgeIds.contains).toList();
   }
 
   bool trySelectEdgeAt(Offset localPosition) {
@@ -357,77 +514,68 @@ class GraphProvider extends ChangeNotifier {
   }
 
   void updateSelectionFromRect(Rect selectionRect) {
-    List<String> newSelection = [];
-    List<String> newSelectedEdgeIds = [];
+    if (_selectInRect(selectionRect)) notifyListeners();
+  }
 
-    // Seleziona nodi
-    for (var node in _nodes) {
-      final width = node.size.width;
-      final height = node.size.height;
+  bool _selectInRect(Rect area) {
+    final nodeIds = [
+      for (final node in visibleNodes)
+        if (area.left <= node.position.dx &&
+            area.top <= node.position.dy &&
+            area.right >= node.position.dx + node.size.width &&
+            area.bottom >= node.position.dy + node.size.height)
+          node.id,
+    ];
+    final edgeIds = [
+      for (final edge in getAggregatedEdges())
+        if (getEdgePath(edge) case final points
+            when points.isNotEmpty && points.every(area.contains))
+          edge.id,
+    ];
 
-      final nodeRect = Rect.fromLTWH(
-        node.position.dx,
-        node.position.dy,
-        width,
-        height,
-      );
-
-      if (selectionRect.left <= nodeRect.left &&
-          selectionRect.right >= nodeRect.right &&
-          selectionRect.top <= nodeRect.top &&
-          selectionRect.bottom >= nodeRect.bottom) {
-        newSelection.add(node.id);
-      }
+    if (listEquals(nodeIds, _selectionNodes) &&
+        listEquals(edgeIds, _selectedEdges)) {
+      return false;
     }
-
-    // Seleziona frecce
-    final aggregatedEdges = getAggregatedEdges();
-    for (var edge in aggregatedEdges) {
-      final points = getEdgePath(edge);
-
-      bool isCompletelyInside = points.every((p) => selectionRect.contains(p));
-      if (isCompletelyInside) {
-        newSelectedEdgeIds.add(edge.id);
-      }
-    }
-
-    bool nodesChanged = _selectionNodes.toString() != newSelection.toString();
-    bool edgesChanged =
-        _selectedEdges.toString() != newSelectedEdgeIds.toString();
-
-    if (nodesChanged || edgesChanged) {
-      _selectionNodes = newSelection;
-      _selectedEdges = newSelectedEdgeIds;
-      notifyListeners();
-    }
+    _selectionNodes = nodeIds;
+    _selectedEdges = edgeIds;
+    return true;
   }
 
   void deleteSelected() {
     if (_selectionNodes.isEmpty && _selectedEdges.isEmpty) return;
 
-    // 1. Rimuovi i nodi selezionati
-    final deletedNodeIds = _selectionNodes.toSet();
-    _nodes.removeWhere((node) => deletedNodeIds.contains(node.id));
-    for (var id in deletedNodeIds) {
-      _nodesMap.remove(id);
+    final deletedIds = _selectionNodes.toSet();
+    final selectedEdges = _selectedEdges.toSet();
+
+    // Gli edge selezionati sono quelli aggregati: risaliamo a quelli reali.
+    _edges.removeWhere(
+      (edge) =>
+          deletedIds.contains(edge.sourceId) ||
+          deletedIds.contains(edge.targetId) ||
+          selectedEdges.contains(_visibleEdgeKey(edge)),
+    );
+
+    // I figli rimasti passano al primo antenato non eliminato.
+    for (int i = 0; i < _nodes.length; i++) {
+      final node = _nodes[i];
+      if (deletedIds.contains(node.id) || !deletedIds.contains(node.parentId)) {
+        continue;
+      }
+      final newParent = _ancestorsOf(
+        node.id,
+      ).where((a) => !deletedIds.contains(a.id)).firstOrNull;
+      _replaceNodeAt(
+        i,
+        node.copyWith(parentId: newParent?.id, clearParent: newParent == null),
+      );
     }
 
-    // 2. Rimuovi gli edge reali partendo dalla mappatura di quelli aggregati selezionati
-    _edges.removeWhere((edge) {
-      if (_selectionNodes.contains(edge.sourceId) ||
-          _selectionNodes.contains(edge.targetId)) {
-        return true;
-      }
+    _nodes.removeWhere((node) => deletedIds.contains(node.id));
+    deletedIds.forEach(_nodesMap.remove);
 
-      final visibleSource = _getVisibleEndpoint(edge.sourceId);
-      final visibleTarget = _getVisibleEndpoint(edge.targetId);
-      final compositeKey = '$visibleSource-$visibleTarget';
-
-      return _selectedEdges.contains(compositeKey);
-    });
-
-    _selectionNodes.clear();
-    _selectedEdges.clear();
+    _selectionNodes = [];
+    _selectedEdges = [];
     _invalidateCache();
     _notifyAndBroadcast();
   }
@@ -436,84 +584,71 @@ class GraphProvider extends ChangeNotifier {
   // GESTIONE COPIA E INCOLLA
   // ==========================================
   void copySelected() {
-    if (_selectionNodes.isEmpty && _selectedEdges.isEmpty) return;
+    if (_selectionNodes.isEmpty) return;
 
-    _clipboardNodes = _nodes
-        .where((n) => _selectionNodes.contains(n.id))
-        .map((n) => GraphNode.fromMap(n.toMap())) // Deep copy
-        .toList();
+    // Un container si copia insieme al suo contenuto.
+    final copiedIds = _withDescendants(_selectionNodes);
+    final selectedEdges = _selectedEdges.toSet();
 
-    // Copia gli archi che sono esplicitamente selezionati O che collegano due nodi selezionati
+    _clipboardNodes = _nodes.where((n) => copiedIds.contains(n.id)).toList();
+
+    // Archi tra nodi copiati, più quelli selezionati che toccano un nodo copiato
     _clipboardEdges = _edges.where((e) {
-      bool isSelected = _selectedEdges.contains(e.id);
-      bool isConnected = _selectionNodes.contains(e.sourceId) &&
-          _selectionNodes.contains(e.targetId);
-      return isSelected || isConnected;
-    }).map((e) => GraphEdge.fromMap(e.toMap())) // Deep copy
-    .toList();
+      final hasSource = copiedIds.contains(e.sourceId);
+      final hasTarget = copiedIds.contains(e.targetId);
+      return (hasSource && hasTarget) ||
+          ((hasSource || hasTarget) &&
+              selectedEdges.contains(_visibleEdgeKey(e)));
+    }).toList();
+    _pasteCount = 0;
   }
 
   void paste() {
-    if (_clipboardNodes.isEmpty && _clipboardEdges.isEmpty) return;
+    if (_clipboardNodes.isEmpty) return;
 
-    final String timestamp = DateTime.now().millisecondsSinceEpoch.toString();
-    final Map<String, String> idMapping = {};
-    
-    // Offset per gli elementi incollati (per non sovrapporli perfettamente)
-    const Offset pasteOffset = Offset(40, 40);
+    // Ogni incolla si sposta un po' di più, per non sovrapporre le copie
+    _pasteCount++;
+    final pasteOffset = const Offset(40, 40) * _pasteCount.toDouble();
+    final idMapping = {
+      for (final node in _clipboardNodes) node.id: 'node_${_uuid.v4()}',
+    };
 
-    // 1. Crea nuovi nodi e mappa gli ID
-    for (var node in _clipboardNodes) {
-      final newId = 'node_${timestamp}_${node.id}';
-      idMapping[node.id] = newId;
-    }
-
-    final List<GraphNode> pastedNodes = _clipboardNodes.map((node) {
-      return GraphNode(
-        id: idMapping[node.id]!,
-        name: '${node.name}',
+    final pastedNodes = _clipboardNodes.map((node) {
+      final parentId = idMapping[node.parentId] ?? node.parentId;
+      return node.copyWith(
+        id: idMapping[node.id],
         position: node.position + pasteOffset,
-        size: node.size,
-        oldSize: node.oldSize,
-        // Se il parent è stato copiato, usa il nuovo ID del parent, altrimenti mantieni l'originale (se esiste ancora)
-        parentId: idMapping[node.parentId] ?? node.parentId, 
-        isCollapsed: node.isCollapsed,
-        isContainer: node.isContainer,
-        icon: node.icon,
-        iconAssetPath: node.iconAssetPath,
-        color: node.color,
-        borderStyle: node.borderStyle,
+        parentId: parentId,
+        clearParent: parentId == null,
       );
     }).toList();
-
-    // 2. Crea nuovi archi
-    final List<GraphEdge> pastedEdges = _clipboardEdges.map((edge) {
-      // Se entrambi i capi dell'arco sono stati copiati, usa i nuovi ID
-      // Altrimenti usa gli ID originali (collegamento tra nuovo e vecchio)
-      return GraphEdge(
-        id: 'edge_${timestamp}_${edge.id}',
-        sourceId: idMapping[edge.sourceId] ?? edge.sourceId,
-        targetId: idMapping[edge.targetId] ?? edge.targetId,
-        label: edge.label,
-        color: edge.color,
-        borderStyle: edge.borderStyle,
-        showSourceArrow: edge.showSourceArrow,
-        showTargetArrow: edge.showTargetArrow,
-      );
-    }).toList();
-
     _nodes.addAll(pastedNodes);
-    for (var n in pastedNodes) {
-      _nodesMap[n.id] = n;
+    for (final node in pastedNodes) {
+      _nodesMap[node.id] = node;
     }
-    _edges.addAll(pastedEdges);
 
-    // 3. Aggiorna la selezione agli elementi appena incollati
-    _selectionNodes = pastedNodes.map((n) => n.id).toList();
-    _selectedEdges = pastedEdges.map((e) => e.id).toList();
+    final pastedEdges = _clipboardEdges
+        .map(
+          (edge) => edge.copyWith(
+            id: 'edge_${_uuid.v4()}',
+            sourceId: idMapping[edge.sourceId],
+            targetId: idMapping[edge.targetId],
+          ),
+        )
+        // Il nodo non copiato all'altro capo può essere stato eliminato
+        .where(
+          (e) =>
+              _nodesMap.containsKey(e.sourceId) &&
+              _nodesMap.containsKey(e.targetId),
+        )
+        .toList();
+    _edges.addAll(pastedEdges);
 
     _recalculateHierarchyBasedOnGeometry();
     _invalidateCache();
+    _selectionNodes = pastedNodes.map((n) => n.id).toList();
+    _selectedEdges = pastedEdges.map(_visibleEdgeKey).toSet().toList();
+    _pruneSelection();
     _notifyAndBroadcast();
   }
 
@@ -521,45 +656,39 @@ class GraphProvider extends ChangeNotifier {
   // METODI DI IMPORTAZIONE
   // ==========================================
   void loadFromGraphData(List<GraphNode> newNodes, List<GraphEdge> newEdges) {
-    _nodes.clear();
-    _edges.clear();
-    _nodes.addAll(newNodes);
-    _nodesMap = {for (var n in _nodes) n.id: n};
-    _edges.addAll(newEdges);
-    _selectionNodes.clear();
-    _selectedEdges.clear();
+    _selectionNodes = [];
+    _selectedEdges = [];
     _draftEdgeSourceId = null;
     _draftEdgeTarget = null;
-    _invalidateCache();
-    notifyListeners();
+    _replaceGraph(newNodes, newEdges);
+    _notifyAndBroadcast();
   }
 
   // ==========================================
-  // GESTIONE SELEZIONE
+  // NODI
   // ==========================================
-  List<GraphNode> get visibleNodes {
-    return _nodes.where((node) {
-      String? currentParentId = node.parentId;
-      Set<String> visited = {node.id}; // Sicurezza anti-loop
+  /// Nodi non nascosti da un container collassato, dallo sfondo al primo piano.
+  List<GraphNode> get visibleNodes => _cachedVisibleNodes ??= List.unmodifiable(
+    _nodes.where((n) => !_isHidden(n.id)),
+  );
 
-      while (currentParentId != null) {
-        if (visited.contains(currentParentId)) break; // Esce se trova un loop
-        visited.add(currentParentId);
-
-        final parentIndex = _nodes.indexWhere((n) => n.id == currentParentId);
-        if (parentIndex == -1) break;
-
-        final parent = _nodes[parentIndex];
-        if (parent.isCollapsed) return false;
-        currentParentId = parent.parentId;
-      }
-      return true;
-    }).toList();
-  }
+  bool _isHidden(String nodeId) =>
+      _ancestorsOf(nodeId).any((parent) => parent.isCollapsed);
 
   void setIsTextEdit(bool isTextEdit) {
+    if (_isTextEdit == isTextEdit) return;
     _isTextEdit = isTextEdit;
     notifyListeners();
+  }
+
+  /// Termina la modifica di un testo e riattiva le scorciatoie del canvas.
+  void endTextEdit() {
+    setIsTextEdit(false);
+    if (canvasFocusNode.context != null) {
+      canvasFocusNode.requestFocus();
+    } else {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
   }
 
   void addNode(GraphNode node) {
@@ -569,13 +698,93 @@ class GraphProvider extends ChangeNotifier {
     _notifyAndBroadcast();
   }
 
-  void updateNameNode(String id, String name) {
-    final index = _nodes.indexWhere((n) => n.id == id);
-    if (index != -1) {
-      _nodes[index] = _nodes[index].copyWith(name: name);
-      _nodesMap[id] = _nodes[index];
-      _notifyAndBroadcast();
+  void updateNameNode(String id, String name) =>
+      _updateNode(id, (node) => node.copyWith(name: name));
+
+  void addTableField(String nodeId) {
+    final node = _nodesMap[nodeId];
+    if (node == null || !node.isTable) return;
+    updateTableFields(nodeId, [
+      ...node.tableFields,
+      const GraphTableField(name: 'New field', type: 'text'),
+    ]);
+  }
+
+  void updateTableField(String nodeId, int fieldIndex, GraphTableField field) {
+    final node = _nodesMap[nodeId];
+    if (node == null ||
+        !node.isTable ||
+        fieldIndex < 0 ||
+        fieldIndex >= node.tableFields.length) {
+      return;
     }
+
+    final fields = [...node.tableFields];
+    fields[fieldIndex] = field;
+    updateTableFields(nodeId, fields);
+  }
+
+  /// Cambia solo il nome o solo il tipo, partendo dal valore attuale del campo:
+  /// i widget possono averne uno superato se non sono ancora stati ridisegnati.
+  void editTableField(
+    String nodeId,
+    int fieldIndex, {
+    String? name,
+    String? type,
+  }) {
+    final field = _nodesMap[nodeId]?.tableFields.elementAtOrNull(fieldIndex);
+    if (field == null) return;
+    updateTableField(
+      nodeId,
+      fieldIndex,
+      GraphTableField(name: name ?? field.name, type: type ?? field.type),
+    );
+  }
+
+  void removeTableField(String nodeId, int fieldIndex) {
+    final node = _nodesMap[nodeId];
+    if (node == null ||
+        !node.isTable ||
+        fieldIndex < 0 ||
+        fieldIndex >= node.tableFields.length) {
+      return;
+    }
+
+    final fields = [...node.tableFields]..removeAt(fieldIndex);
+    updateTableFields(nodeId, fields);
+  }
+
+  void updateTableFields(String nodeId, List<GraphTableField> fields) {
+    if (_nodesMap[nodeId]?.isTable != true) return;
+    _updateNode(
+      nodeId,
+      (node) => node.copyWith(
+        tableFields: List.unmodifiable(fields),
+        size: node.isTableExpanded
+            ? Size(
+                node.size.width,
+                GraphNode.tableExpandedHeight(fields.length),
+              )
+            : node.size,
+      ),
+      affectsPaths: true,
+    );
+  }
+
+  void toggleTableExpansion(String nodeId) {
+    if (_nodesMap[nodeId]?.isTable != true) return;
+    _updateNode(nodeId, (node) {
+      final isExpanded = !node.isTableExpanded;
+      return node.copyWith(
+        isTableExpanded: isExpanded,
+        size: Size(
+          node.size.width,
+          isExpanded
+              ? GraphNode.tableExpandedHeight(node.tableFields.length)
+              : GraphNode.tableCollapsedHeight,
+        ),
+      );
+    }, affectsPaths: true);
   }
 
   void updateNodeIcon(
@@ -584,164 +793,80 @@ class GraphProvider extends ChangeNotifier {
     String? iconAssetPath,
     bool clearIcon = false,
     bool clearIconAsset = false,
-  }) {
-    final index = _nodes.indexWhere((n) => n.id == id);
-    if (index != -1) {
-      _nodes[index] = _nodes[index].copyWith(
-        icon: icon,
-        iconAssetPath: iconAssetPath,
-        clearIcon: clearIcon,
-        clearIconAsset: clearIconAsset,
+  }) => _updateNode(
+    id,
+    (node) => node.copyWith(
+      icon: icon,
+      iconAssetPath: iconAssetPath,
+      clearIcon: clearIcon,
+      clearIconAsset: clearIconAsset,
+    ),
+  );
+
+  void updateNodeColor(String id, Color color) =>
+      _updateNode(id, (node) => node.copyWith(color: color));
+
+  void updateNodeBorderStyle(String id, BorderStyleType borderStyle) =>
+      _updateNode(id, (node) => node.copyWith(borderStyle: borderStyle));
+
+  /// [id] può essere un arco reale o uno aggregato: nel secondo caso la
+  /// modifica vale per tutti gli archi che rappresenta.
+  void _updateEdges(String id, GraphEdge Function(GraphEdge edge) change) {
+    var changed = false;
+    for (int i = 0; i < _edges.length; i++) {
+      if (_edges[i].id == id || _visibleEdgeKey(_edges[i]) == id) {
+        _edges[i] = change(_edges[i]);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _invalidateCache();
+    _notifyAndBroadcast();
+  }
+
+  void updateEdgeColor(String id, Color color) =>
+      _updateEdges(id, (edge) => edge.copyWith(color: color));
+
+  void updateEdgeBorderStyle(String id, BorderStyleType style) =>
+      _updateEdges(id, (edge) => edge.copyWith(borderStyle: style));
+
+  void updateEdgeLabel(String id, String label) =>
+      _updateEdges(id, (edge) => edge.copyWith(label: label));
+
+  void updateEdgeArrows(String id, {bool? showSource, bool? showTarget}) =>
+      _updateEdges(
+        id,
+        (edge) => edge.copyWith(
+          showSourceArrow: showSource,
+          showTargetArrow: showTarget,
+        ),
       );
-      _nodesMap[id] = _nodes[index];
-      _notifyAndBroadcast();
-    }
-  }
 
-  void updateNodeColor(String id, Color color) {
-    final index = _nodes.indexWhere((n) => n.id == id);
-    if (index != -1) {
-      _nodes[index] = _nodes[index].copyWith(color: color);
-      _nodesMap[id] = _nodes[index];
-      _notifyAndBroadcast();
-    }
-  }
+  void resizeNode(String id, Size newSize) => _updateNode(
+    id,
+    (node) => node.copyWith(
+      size: Size(
+        max(newSize.width, _minContainerSize.width),
+        max(newSize.height, _minContainerSize.height),
+      ),
+    ),
+    affectsPaths: true,
+  );
 
-  void updateNodeBorderStyle(String id, BorderStyleType borderStyle) {
-    final index = _nodes.indexWhere((n) => n.id == id);
-    if (index != -1) {
-      _nodes[index] = _nodes[index].copyWith(borderStyle: borderStyle);
-      _nodesMap[id] = _nodes[index];
-      _notifyAndBroadcast();
-    }
-  }
-
-  void updateEdgeColor(String id, Color color) {
-    final index = _edges.indexWhere((e) => e.id == id);
-    if (index != -1) {
-      _edges[index] = _edges[index].copyWith(color: color);
-    } else {
-      for (int i = 0; i < _edges.length; i++) {
-        final visibleSource = _getVisibleEndpoint(_edges[i].sourceId);
-        final visibleTarget = _getVisibleEndpoint(_edges[i].targetId);
-        final compositeKey = '$visibleSource-$visibleTarget';
-        if (compositeKey == id) {
-          _edges[i] = _edges[i].copyWith(color: color);
-        }
-      }
-    }
-    _invalidateCache();
-    _notifyAndBroadcast();
-  }
-
-  void updateEdgeBorderStyle(String id, BorderStyleType style) {
-    final index = _edges.indexWhere((e) => e.id == id);
-    if (index != -1) {
-      _edges[index] = _edges[index].copyWith(borderStyle: style);
-    } else {
-      for (int i = 0; i < _edges.length; i++) {
-        final visibleSource = _getVisibleEndpoint(_edges[i].sourceId);
-        final visibleTarget = _getVisibleEndpoint(_edges[i].targetId);
-        final compositeKey = '$visibleSource-$visibleTarget';
-        if (compositeKey == id) {
-          _edges[i] = _edges[i].copyWith(borderStyle: style);
-        }
-      }
-    }
-    _invalidateCache();
-    _notifyAndBroadcast();
-  }
-
-  void updateEdgeLabel(String id, String label) {
-    final index = _edges.indexWhere((e) => e.id == id);
-    if (index != -1) {
-      _edges[index] = _edges[index].copyWith(label: label);
-    } else {
-      for (int i = 0; i < _edges.length; i++) {
-        final visibleSource = _getVisibleEndpoint(_edges[i].sourceId);
-        final visibleTarget = _getVisibleEndpoint(_edges[i].targetId);
-        final compositeKey = '$visibleSource-$visibleTarget';
-        if (compositeKey == id) {
-          _edges[i] = _edges[i].copyWith(label: label);
-        }
-      }
-    }
-    _invalidateCache();
-    _notifyAndBroadcast();
-  }
-
-  void updateEdgeArrows(String id, {bool? showSource, bool? showTarget}) {
-    final index = _edges.indexWhere((e) => e.id == id);
-    if (index != -1) {
-      _edges[index] = _edges[index].copyWith(
-        showSourceArrow: showSource,
-        showTargetArrow: showTarget,
-      );
-    } else {
-      for (int i = 0; i < _edges.length; i++) {
-        final visibleSource = _getVisibleEndpoint(_edges[i].sourceId);
-        final visibleTarget = _getVisibleEndpoint(_edges[i].targetId);
-        final compositeKey = '$visibleSource-$visibleTarget';
-        if (compositeKey == id) {
-          _edges[i] = _edges[i].copyWith(
-            showSourceArrow: showSource,
-            showTargetArrow: showTarget,
-          );
-        }
-      }
-    }
-    _invalidateCache();
-    _notifyAndBroadcast();
-  }
-
-  void resizeNode(String id, Size newSize) {
-    final index = _nodes.indexWhere((n) => n.id == id);
-    if (index != -1) {
-      final width = newSize.width < 150 ? 150.0 : newSize.width;
-      final height = newSize.height < 100 ? 100.0 : newSize.height;
-
-      _nodes[index] = _nodes[index].copyWith(size: Size(width, height));
-      _nodesMap[id] = _nodes[index];
-      _invalidateCache(pathsOnly: true);
-      _notifyAndBroadcast();
-    }
-  }
-
+  /// Sposta il nodo, o tutta la selezione se ne fa parte, con i discendenti.
   void moveNode(String id, Offset delta) {
-    final Set<String> baseIdsToMove = _selectionNodes.toSet();
-    final Set<String> allIdsToMove = Set.from(baseIdsToMove);
-
-    void findDescendants(String parentId) {
-      for (var node in _nodes) {
-        if (node.parentId == parentId && !allIdsToMove.contains(node.id)) {
-          allIdsToMove.add(node.id);
-          findDescendants(node.id);
-        }
-      }
-    }
-
-    if (baseIdsToMove.length == 1) {
-      findDescendants(baseIdsToMove.first);
-    }
-
-    // Lista di supporto per spostare i nodi in movimento in fondo all'array
-    List<GraphNode> movedNodes = [];
-
+    final movedIds = _withDescendants(
+      _selectionNodes.contains(id) ? _selectionNodes : [id],
+    );
     for (int i = 0; i < _nodes.length; i++) {
       final node = _nodes[i];
-      if (allIdsToMove.contains(node.id)) {
-        _nodes[i] = node.copyWith(position: node.position + delta);
-        _nodesMap[node.id] = _nodes[i];
-        movedNodes.add(_nodes[i]);
+      if (movedIds.contains(node.id)) {
+        _replaceNodeAt(i, node.copyWith(position: node.position + delta));
       }
     }
 
-    // Portali in fondo alla lista per garantire il primo piano visivo DURANTE il drag
-    if (movedNodes.isNotEmpty) {
-      _nodes.removeWhere((n) => allIdsToMove.contains(n.id));
-      _nodes.addAll(movedNodes);
-    }
-
+    // In primo piano già durante il drag
+    _bringToFront(movedIds);
     _invalidateCache(pathsOnly: true);
     _notifyAndBroadcast();
   }
@@ -751,7 +876,7 @@ class GraphProvider extends ChangeNotifier {
       node.position.dx,
       node.position.dy,
       node.size.width,
-      node.isContainer ? node.size.height : node.size.width,
+      node.size.height,
     );
   }
 
@@ -759,56 +884,12 @@ class GraphProvider extends ChangeNotifier {
   // GESTIONE CONTAINER (DRAG, DROP, COLLAPSE)
   // ==========================================
   void handleNodeDrop(String nodeId) {
-    final Set<String> familyIds = {nodeId};
-    void findDescendants(String parentId) {
-      for (var n in _nodes) {
-        if (n.parentId == parentId && !familyIds.contains(n.id)) {
-          familyIds.add(n.id);
-          findDescendants(n.id);
-        }
-      }
-    }
-
-    findDescendants(nodeId);
-
-    List<GraphNode> familyNodes = [];
-    for (var n in _nodes) {
-      if (familyIds.contains(n.id)) {
-        familyNodes.add(n);
-      }
-    }
-
-    if (familyNodes.isNotEmpty) {
-      _nodes.removeWhere((n) => familyIds.contains(n.id));
-      _nodes.addAll(familyNodes);
-    }
-
+    // Un semplice click passa di qui senza cambiare nulla: in quel caso
+    // evitiamo di trasmettere e salvare il grafo.
+    final before = [..._nodes];
+    _bringToFront(_withDescendants([nodeId]));
     _recalculateHierarchyBasedOnGeometry();
-    _notifyAndBroadcast();
-  }
-
-  void autoAdoptNodes(GraphNode container) {
-    _recalculateHierarchyBasedOnGeometry();
-    _notifyAndBroadcast();
-  }
-
-  void _enforceParentChildZOrder() {
-    bool requiresSorting = true;
-    while (requiresSorting) {
-      requiresSorting = false;
-      for (int i = 0; i < _nodes.length; i++) {
-        final node = _nodes[i];
-        if (node.parentId != null) {
-          final parentIndex = _nodes.indexWhere((n) => n.id == node.parentId);
-          if (parentIndex != -1 && parentIndex > i) {
-            final childToMove = _nodes.removeAt(i);
-            _nodes.insert(parentIndex, childToMove);
-            requiresSorting = true;
-            break;
-          }
-        }
-      }
-    }
+    if (!listEquals(before, _nodes)) _notifyAndBroadcast();
   }
 
   void updateContainerChildren(String containerId) {
@@ -816,236 +897,199 @@ class GraphProvider extends ChangeNotifier {
     _notifyAndBroadcast();
   }
 
+  /// Riordina i nodi in modo che ogni padre stia sotto i propri figli.
+  void _enforceParentChildZOrder() {
+    final sorted = <GraphNode>[];
+    final placed = <String>{};
+    final waiting = <String, List<GraphNode>>{};
+
+    void place(GraphNode node) {
+      sorted.add(node);
+      placed.add(node.id);
+      waiting.remove(node.id)?.forEach(place);
+    }
+
+    for (final node in _nodes) {
+      final parentId = node.parentId;
+      if (parentId == null ||
+          placed.contains(parentId) ||
+          !_nodesMap.containsKey(parentId)) {
+        place(node);
+      } else {
+        (waiting[parentId] ??= []).add(node);
+      }
+    }
+
+    // Con un ciclo qualche nodo resterebbe in attesa: meglio non toccare nulla
+    if (sorted.length != _nodes.length) return;
+    _nodes
+      ..clear()
+      ..addAll(sorted);
+    _invalidateCache(pathsOnly: true);
+  }
+
   void _bringOverlappingNodesToFront(String containerId) {
-    final containerIndex = _nodes.indexWhere((n) => n.id == containerId);
-    if (containerIndex == -1) return;
+    final container = _nodesMap[containerId];
+    if (container == null) return;
 
-    final container = _nodes[containerIndex];
     final containerRect = _getEffectiveRect(container);
-
-    Set<String> overlappingIds = {};
-    for (var n in _nodes) {
-      if (n.id == containerId ||
-          n.parentId == containerId ||
-          _isAncestor(n.id, containerId)) {
-        continue;
-      }
-      if (containerRect.overlaps(_getEffectiveRect(n))) {
-        overlappingIds.add(n.id);
-      }
-    }
-
-    if (overlappingIds.isEmpty) return;
-
-    Set<String> familyIds = Set.from(overlappingIds);
-    void findDescendants(String parentId) {
-      for (var n in _nodes) {
-        if (n.parentId == parentId && !familyIds.contains(n.id)) {
-          familyIds.add(n.id);
-          findDescendants(n.id);
-        }
-      }
-    }
-
-    for (var id in overlappingIds) {
-      findDescendants(id);
-    }
-
-    List<GraphNode> nodesToFront = [];
-    for (var n in _nodes) {
-      if (familyIds.contains(n.id)) {
-        nodesToFront.add(n);
-      }
-    }
-
-    if (nodesToFront.isNotEmpty) {
-      _nodes.removeWhere((n) => familyIds.contains(n.id));
-      _nodes.addAll(nodesToFront);
+    final ancestorIds = _ancestorsOf(containerId).map((a) => a.id).toSet();
+    final overlappingIds = [
+      for (final n in _nodes)
+        if (n.id != containerId &&
+            n.parentId != containerId &&
+            !ancestorIds.contains(n.id) &&
+            containerRect.overlaps(_getEffectiveRect(n)))
+          n.id,
+    ];
+    if (overlappingIds.isNotEmpty) {
+      _bringToFront(_withDescendants(overlappingIds));
     }
   }
 
   void toggleCollapse(String nodeId) {
     final index = _nodes.indexWhere((n) => n.id == nodeId);
-    if (index != -1) {
-      var size = !_nodes[index].isCollapsed
-          ? GraphNode.defaultNodeSize
-          : _nodes[index].oldSize;
+    if (index == -1) return;
 
-      _nodes[index] = _nodes[index].copyWith(
-        size: size,
-        oldSize: _nodes[index].size,
-        isCollapsed: !_nodes[index].isCollapsed,
-      );
-      _nodesMap[nodeId] = _nodes[index];
-      _invalidateCache();
-      _notifyAndBroadcast();
-    }
+    final node = _nodes[index];
+    _replaceNodeAt(
+      index,
+      node.isCollapsed
+          ? node.copyWith(
+              isCollapsed: false,
+              size: node.oldSize ?? GraphNode.defaultContainerSize,
+            )
+          : node.copyWith(
+              isCollapsed: true,
+              size: GraphNode.defaultNodeSize,
+              oldSize: node.size,
+            ),
+    );
+    _invalidateCache();
+    _pruneSelection();
+    _notifyAndBroadcast();
   }
 
   // ==========================================
   // GESTIONE EDGE (ARCHI)
   // ==========================================
-  String _getVisibleEndpoint(String nodeId) {
-    var current = _nodes.cast<GraphNode?>().firstWhere(
-      (n) => n?.id == nodeId,
-      orElse: () => null,
-    );
-    String visibleId = nodeId;
-    Set<String> visited = {nodeId};
+  /// Il container collassato più esterno che nasconde il nodo, o il nodo stesso.
+  String _getVisibleEndpoint(String nodeId) =>
+      _ancestorsOf(nodeId).where((a) => a.isCollapsed).lastOrNull?.id ?? nodeId;
 
-    while (current != null && current.parentId != null) {
-      if (visited.contains(current.parentId!)) break;
-      visited.add(current.parentId!);
-
-      final parent = _nodes.cast<GraphNode?>().firstWhere(
-        (n) => n?.id == current!.parentId,
-        orElse: () => null,
-      );
-      if (parent != null && parent.isCollapsed) {
-        visibleId = parent.id;
-      }
-      current = parent;
-    }
-    return visibleId;
-  }
+  /// Id dell'arco aggregato (quello disegnato) che rappresenta [edge].
+  String _visibleEdgeKey(GraphEdge edge) =>
+      '${_getVisibleEndpoint(edge.sourceId)}->'
+      '${_getVisibleEndpoint(edge.targetId)}';
 
   List<AggregatedEdge> getAggregatedEdges() {
     if (_cachedAggregatedEdges != null) return _cachedAggregatedEdges!;
 
-    Map<String, AggregatedEdge> aggregatedMap = {};
-    for (var edge in _edges) {
-      final visibleSource = _getVisibleEndpoint(edge.sourceId);
-      final visibleTarget = _getVisibleEndpoint(edge.targetId);
-      if (visibleSource == visibleTarget) continue;
+    final groups = <String, List<GraphEdge>>{};
+    for (final edge in _edges) {
+      (groups[_visibleEdgeKey(edge)] ??= []).add(edge);
+    }
 
-      final key = '$visibleSource-$visibleTarget';
-      if (aggregatedMap.containsKey(key)) {
-        final existing = aggregatedMap[key]!;
-        aggregatedMap[key] = AggregatedEdge(
-          id: existing.id,
-          sourceId: existing.sourceId,
-          targetId: existing.targetId,
-          count: existing.count + 1,
-          label: existing.label,
-          color: existing.color,
-          borderStyle: existing.borderStyle,
-          showSourceArrow: existing.showSourceArrow,
-          showTargetArrow: existing.showTargetArrow,
-        );
-      } else {
-        aggregatedMap[key] = AggregatedEdge(
-          id: key,
-          sourceId: visibleSource,
-          targetId: visibleTarget,
-          count: 1,
+    final aggregated = <AggregatedEdge>[];
+    _edgeSlots.clear();
+    _portCounts.clear();
+    for (final MapEntry(key: id, value: group) in groups.entries) {
+      final edge = group.first;
+      final sourceId = _getVisibleEndpoint(edge.sourceId);
+      final targetId = _getVisibleEndpoint(edge.targetId);
+      if (sourceId == targetId) continue;
+
+      final sourceSlot = _portCounts[sourceId] ?? 0;
+      final targetSlot = _portCounts[targetId] ?? 0;
+      _portCounts[sourceId] = sourceSlot + 1;
+      _portCounts[targetId] = targetSlot + 1;
+      _edgeSlots[id] = (
+        source: sourceSlot,
+        target: targetSlot,
+        lane: aggregated.length % 6,
+      );
+      aggregated.add(
+        AggregatedEdge(
+          id: id,
+          sourceId: sourceId,
+          targetId: targetId,
+          count: group.length,
           label: edge.label,
           color: edge.color,
           borderStyle: edge.borderStyle,
           showSourceArrow: edge.showSourceArrow,
           showTargetArrow: edge.showTargetArrow,
-        );
-      }
+        ),
+      );
     }
-    _cachedAggregatedEdges = aggregatedMap.values.toList();
-    return _cachedAggregatedEdges!;
+    return _cachedAggregatedEdges = aggregated;
+  }
+
+  /// Scostamento della freccia dal centro del nodo, per non sovrapporla alle
+  /// altre collegate allo stesso lato.
+  static Offset _portOffset(Size size, int slot, int total, bool horizontal) {
+    if (total <= 1) return Offset.zero;
+    final side = horizontal ? size.height : size.width;
+    final step = (side * 0.7 / (total - 1)).clamp(20.0, 25.0);
+    final shift = (slot - (total - 1) / 2) * step;
+    return horizontal ? Offset(0, shift) : Offset(shift, 0);
   }
 
   List<Offset> getEdgePath(AggregatedEdge edge) {
-    if (_edgePathCache.containsKey(edge.id)) return _edgePathCache[edge.id]!;
+    final cached = _edgePathCache[edge.id];
+    if (cached != null) return cached;
 
-    final source = _nodes.cast<GraphNode?>().firstWhere(
-      (n) => n?.id == edge.sourceId,
-      orElse: () => null,
+    getAggregatedEdges(); // Garantisce che gli slot siano aggiornati
+    final source = _nodesMap[edge.sourceId];
+    final target = _nodesMap[edge.targetId];
+    final slot = _edgeSlots[edge.id];
+    if (source == null || target == null || slot == null) return const [];
+
+    final sRect = _getEffectiveRect(source);
+    final tRect = _getEffectiveRect(target);
+    final distance = tRect.center - sRect.center;
+    final horizontal = distance.dx.abs() > distance.dy.abs();
+    final virtualSRect = sRect.shift(
+      _portOffset(
+        source.size,
+        slot.source,
+        _portCounts[source.id]!,
+        horizontal,
+      ),
     );
-    final target = _nodes.cast<GraphNode?>().firstWhere(
-      (n) => n?.id == edge.targetId,
-      orElse: () => null,
+    final virtualTRect = tRect.shift(
+      _portOffset(
+        target.size,
+        slot.target,
+        _portCounts[target.id]!,
+        horizontal,
+      ),
     );
 
-    if (source == null || target == null) return [];
-
-    final sRect = Rect.fromLTWH(
-      source.position.dx,
-      source.position.dy,
-      source.size.width,
-      source.size.height,
-    );
-    final tRect = Rect.fromLTWH(
-      target.position.dx,
-      target.position.dy,
-      target.size.width,
-      target.size.height,
-    );
-
-    final aggregatedEdges = getAggregatedEdges();
-    final Map<String, List<String>> nodePorts = {};
-    for (var e in aggregatedEdges) {
-      nodePorts.putIfAbsent(e.sourceId, () => []).add(e.id);
-      nodePorts.putIfAbsent(e.targetId, () => []).add(e.id);
+    if (_isInteracting || !EdgeRoutingService.heavyCalculationEnabled) {
+      final points = EdgeRoutingService.fastPath(virtualSRect, virtualTRect);
+      // Durante un'interazione il percorso è provvisorio
+      if (!_isInteracting) _edgePathCache[edge.id] = points;
+      return points;
     }
 
-    final sourceIndex = nodePorts[source.id]?.indexOf(edge.id) ?? 0;
-    final sourceTotal = nodePorts[source.id]?.length ?? 1;
-    final targetIndex = nodePorts[target.id]?.indexOf(edge.id) ?? 0;
-    final targetTotal = nodePorts[target.id]?.length ?? 1;
-
-    final dx = tRect.center.dx - sRect.center.dx;
-    final dy = tRect.center.dy - sRect.center.dy;
-
-    Offset sOffset = Offset.zero;
-    Offset tOffset = Offset.zero;
-    const double minStep = 20.0;
-
-    if (dx.abs() > dy.abs()) {
-      if (sourceTotal > 1) {
-        final step = ((source.size.height * 0.7) / (sourceTotal - 1)).clamp(minStep, 25.0);
-        sOffset = Offset(0, (sourceIndex - (sourceTotal - 1) / 2) * step);
-      }
-      if (targetTotal > 1) {
-        final step = ((target.size.height * 0.7) / (targetTotal - 1)).clamp(minStep, 25.0);
-        tOffset = Offset(0, (targetIndex - (targetTotal - 1) / 2) * step);
-      }
-    } else {
-      if (sourceTotal > 1) {
-        final step = ((source.size.width * 0.7) / (sourceTotal - 1)).clamp(minStep, 25.0);
-        sOffset = Offset((sourceIndex - (sourceTotal - 1) / 2) * step, 0);
-      }
-      if (targetTotal > 1) {
-        final step = ((target.size.width * 0.7) / (targetTotal - 1)).clamp(minStep, 25.0);
-        tOffset = Offset((targetIndex - (targetTotal - 1) / 2) * step, 0);
-      }
-    }
-
-    final virtualSRect = sRect.shift(sOffset);
-    final virtualTRect = tRect.shift(tOffset);
-
-    if (_isInteracting) {
-      return [
-        virtualSRect.center,
-        Offset(virtualSRect.center.dx, virtualTRect.center.dy),
-        virtualTRect.center,
-      ];
-    }
-
-    final int globalIndex = aggregatedEdges.indexOf(edge);
-    final double laneOffset = (globalIndex % 6) * 20.0;
-
-    List<Rect> obstacles = [];
-    for (var node in visibleNodes) {
-      if (node.id == source.id || node.id == target.id) continue;
-      if (node.isContainer && (_isAncestor(node.id, source.id) || _isAncestor(node.id, target.id))) continue;
-      obstacles.add(Rect.fromLTWH(node.position.dx, node.position.dy, node.size.width, node.size.height));
-    }
-
-    final points = EdgeRoutingService.calculateOrthogonalPoints(
-      virtualSRect,
-      virtualTRect,
-      obstacles: obstacles,
-      laneOffset: laneOffset,
-    );
-
-    _edgePathCache[edge.id] = points;
-    return points;
+    final ancestorIds = {
+      for (final a in _ancestorsOf(source.id)) a.id,
+      for (final a in _ancestorsOf(target.id)) a.id,
+    };
+    return _edgePathCache[edge.id] =
+        EdgeRoutingService.calculateOrthogonalPoints(
+          virtualSRect,
+          virtualTRect,
+          obstacles: [
+            for (final node in visibleNodes)
+              if (node.id != source.id &&
+                  node.id != target.id &&
+                  !ancestorIds.contains(node.id))
+                _getEffectiveRect(node),
+          ],
+          laneOffset: slot.lane * 20.0,
+        );
   }
 
   void startEdge(String sourceNodeId) {
@@ -1061,66 +1105,45 @@ class GraphProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ritorna true se i due nodi erano già collegati.
   bool finishEdge(Offset position) {
-    bool message = false;
-    if (_draftEdgeSourceId == null) return message;
-
-    GraphNode? targetNode;
-    for (var node in nodes.reversed) {
-      if (node.id == _draftEdgeSourceId) continue;
-      final rect = Rect.fromLTWH(node.position.dx, node.position.dy, node.size.width, node.size.height);
-      if (rect.contains(position)) {
-        targetNode = node;
-        break;
-      }
-    }
-
-    if (targetNode != null) {
-      bool edgeAlreadyExists = edges.any((edge) {
-        return (edge.sourceId == _draftEdgeSourceId && edge.targetId == targetNode!.id) ||
-               (edge.sourceId == targetNode!.id && edge.targetId == _draftEdgeSourceId);
-      });
-
-      if (!edgeAlreadyExists) {
-        final newEdge = GraphEdge(
-          id: DateTime.now().millisecondsSinceEpoch.toString(),
-          sourceId: _draftEdgeSourceId!,
-          targetId: targetNode.id,
-        );
-        edges.add(newEdge);
-        _invalidateCache();
-        _selectedEdges.clear();
-        _selectedEdges.add(newEdge.id);
-        _broadcastGraphUpdate();
-      } else {
-        message = true;
-      }
-    }
+    final sourceId = _draftEdgeSourceId;
+    if (sourceId == null) return false;
 
     _draftEdgeSourceId = null;
     _draftEdgeTarget = null;
-    notifyListeners();
-    return message;
-  }
 
-  bool isAncestor(String ancestorId, String childId) => _isAncestor(ancestorId, childId);
-
-  bool _isAncestor(String ancestorId, String childId) {
-    String? currentId = childId;
-    Set<String> visited = {childId};
-    while (currentId != null) {
-      final nodeIndex = _nodes.indexWhere((n) => n.id == currentId);
-      if (nodeIndex == -1) break;
-      final parentId = _nodes[nodeIndex].parentId;
-      if (parentId == ancestorId) return true;
-      if (parentId != null) {
-        if (visited.contains(parentId)) break;
-        visited.add(parentId);
-      }
-      currentId = parentId;
+    final targetId = _hitTestNodes(position)?.id;
+    if (targetId == null || targetId == sourceId) {
+      notifyListeners();
+      return false;
     }
+
+    final alreadyExists = _edges.any(
+      (e) =>
+          (e.sourceId == sourceId && e.targetId == targetId) ||
+          (e.sourceId == targetId && e.targetId == sourceId),
+    );
+    if (alreadyExists) {
+      notifyListeners();
+      return true;
+    }
+
+    final newEdge = GraphEdge(
+      id: 'edge_${_uuid.v4()}',
+      sourceId: sourceId,
+      targetId: targetId,
+    );
+    _edges.add(newEdge);
+    _invalidateCache();
+    _selectionNodes = [];
+    _selectedEdges = [_visibleEdgeKey(newEdge)];
+    _notifyAndBroadcast();
     return false;
   }
+
+  bool isAncestor(String ancestorId, String childId) =>
+      _ancestorsOf(childId).any((a) => a.id == ancestorId);
 
   GraphNode? _hitTestNodes(Offset position) {
     for (var node in visibleNodes.reversed) {
@@ -1151,24 +1174,25 @@ class GraphProvider extends ChangeNotifier {
 
   Alignment? _hitTestResizeHandles(Offset position) {
     if (_selectionNodes.isEmpty) return null;
-    final node = _nodes.cast<GraphNode?>().firstWhere((n) => n?.id == _selectionNodes.first, orElse: () => null);
+    final node = _nodesMap[_selectionNodes.first];
     if (node == null || !node.isContainer || node.isCollapsed) return null;
 
+    // Stessa fascia sensibile disegnata da NodeWidget attorno al bordo
+    const tolerance = 10.0;
     final rect = _getEffectiveRect(node);
-    const double thickness = 20.0;
-    const double halfThickness = thickness / 2;
+    if (!rect.inflate(tolerance).contains(position)) return null;
 
-    if (Rect.fromLTWH(rect.left - halfThickness, rect.top - halfThickness, thickness, thickness).contains(position)) return Alignment.topLeft;
-    if (Rect.fromLTWH(rect.right - halfThickness, rect.top - halfThickness, thickness, thickness).contains(position)) return Alignment.topRight;
-    if (Rect.fromLTWH(rect.left - halfThickness, rect.bottom - halfThickness, thickness, thickness).contains(position)) return Alignment.bottomLeft;
-    if (Rect.fromLTWH(rect.right - halfThickness, rect.bottom - halfThickness, thickness, thickness).contains(position)) return Alignment.bottomRight;
+    double side(double value, double start, double end) {
+      if (value < start + tolerance) return -1;
+      if (value >= end - tolerance) return 1;
+      return 0;
+    }
 
-    if (Rect.fromLTWH(rect.left + halfThickness, rect.top - halfThickness, rect.width - thickness, thickness).contains(position)) return Alignment.topCenter;
-    if (Rect.fromLTWH(rect.left + halfThickness, rect.bottom - halfThickness, rect.width - thickness, thickness).contains(position)) return Alignment.bottomCenter;
-    if (Rect.fromLTWH(rect.left - halfThickness, rect.top + halfThickness, thickness, rect.height - thickness).contains(position)) return Alignment.centerLeft;
-    if (Rect.fromLTWH(rect.right - halfThickness, rect.top + halfThickness, thickness, rect.height - thickness).contains(position)) return Alignment.centerRight;
-
-    return null;
+    final handle = Alignment(
+      side(position.dx, rect.left, rect.right),
+      side(position.dy, rect.top, rect.bottom),
+    );
+    return handle == Alignment.center ? null : handle;
   }
 
   // ==========================================
@@ -1191,7 +1215,10 @@ class GraphProvider extends ChangeNotifier {
     final GraphNode node = _nodes.removeAt(actualOldIndex);
     _nodes.insert(actualNewIndex, node);
 
-    notifyListeners();
+    // Un container davanti ai propri figli li coprirebbe
+    _enforceParentChildZOrder();
+    _invalidateCache(pathsOnly: true);
+    _notifyAndBroadcast();
   }
 
   void handlePointerDown(Offset position) {
@@ -1204,7 +1231,9 @@ class GraphProvider extends ChangeNotifier {
 
     _interactionMode = InteractionMode.clicking;
 
-    if (_activeTool == ToolType.node || _activeTool == ToolType.container) {
+    if (_activeTool == ToolType.node ||
+        _activeTool == ToolType.container ||
+        _activeTool == ToolType.table) {
       _isTextEdit = false;
       _createNewNodeAt(position);
       return;
@@ -1228,6 +1257,8 @@ class GraphProvider extends ChangeNotifier {
         _interactionMode = InteractionMode.resizingNode;
         _activeResizeHandle = handle;
         _interactingNodeId = _selectionNodes.first;
+        _resizeStartRect = _getEffectiveRect(_nodesMap[_interactingNodeId]!);
+        _resizeDelta = Offset.zero;
         return;
       }
 
@@ -1272,103 +1303,121 @@ class GraphProvider extends ChangeNotifier {
   void handlePointerMove(Offset position, Offset delta) {
     switch (_interactionMode) {
       case InteractionMode.draggingNode:
-        if (_interactingNodeId != null) moveNode(_interactingNodeId!, delta);
-        break;
+        if (delta != Offset.zero) moveNode(_interactingNodeId!, delta);
       case InteractionMode.resizingNode:
         _applyResize(delta);
-        break;
       case InteractionMode.creatingEdge:
         updateDraftEdge(position);
-        break;
       case InteractionMode.rectSelecting:
+        final start = _startPosition;
+        if (start == null) return;
         _currentPosition = position;
-        Rect rect = Rect.fromPoints(_startPosition!, _currentPosition!);
-        updateSelectionFromRect(rect);
-        break;
-      default:
+        _selectInRect(Rect.fromPoints(start, position));
+        notifyListeners();
+      case InteractionMode.idle:
+      case InteractionMode.tool:
+      case InteractionMode.panning:
+      case InteractionMode.clicking:
         break;
     }
-    notifyListeners();
   }
 
   bool handlePointerUp(Offset position) {
     bool message = false;
     if (_interactionMode == InteractionMode.creatingEdge) {
       message = finishEdge(position);
-    } else if (_interactionMode == InteractionMode.draggingNode && _interactingNodeId != null) {
+    } else if (_interactionMode == InteractionMode.draggingNode &&
+        _interactingNodeId != null) {
       handleNodeDrop(_interactingNodeId!);
-    } else if (_interactionMode == InteractionMode.resizingNode && _interactingNodeId != null) {
+    } else if (_interactionMode == InteractionMode.resizingNode &&
+        _interactingNodeId != null) {
       updateContainerChildren(_interactingNodeId!);
     }
+    _endInteraction();
+    return message;
+  }
+
+  /// Il sistema ha interrotto il gesto (es. passaggio a un'altra app).
+  void handlePointerCancel() {
+    _draftEdgeSourceId = null;
+    _draftEdgeTarget = null;
+    _endInteraction();
+  }
+
+  void _endInteraction() {
     _interactionMode = InteractionMode.idle;
     _activeResizeHandle = null;
     _interactingNodeId = null;
     _startPosition = null;
     notifyListeners();
-    return message;
   }
 
-  void _applyResize(Offset rawDelta) {
-    if (_interactingNodeId == null || _activeResizeHandle == null) return;
+  static const _minContainerSize = Size(150, 100);
+
+  /// [delta] è già in coordinate del canvas, quindi non va diviso per lo zoom.
+  void _applyResize(Offset delta) {
+    final handle = _activeResizeHandle;
     final index = _nodes.indexWhere((n) => n.id == _interactingNodeId);
-    if (index == -1) return;
+    if (handle == null || index == -1) return;
 
-    final node = _nodes[index];
-    final deltaX = rawDelta.dx / zoomScale;
-    final deltaY = rawDelta.dy / zoomScale;
+    // Partiamo sempre dal rettangolo iniziale: accumulando sulle dimensioni
+    // già limitate al minimo, il bordo si staccherebbe dal puntatore.
+    _resizeDelta += delta;
+    final start = _resizeStartRect;
+    final width = max(
+      start.width + handle.x * _resizeDelta.dx,
+      _minContainerSize.width,
+    );
+    final height = max(
+      start.height + handle.y * _resizeDelta.dy,
+      _minContainerSize.height,
+    );
 
-    double newWidth = node.size.width;
-    double newHeight = node.size.height;
-    double newX = node.position.dx;
-    double newY = node.position.dy;
-
-    const double minWidth = 150.0;
-    const double minHeight = 100.0;
-
-    if (_activeResizeHandle == Alignment.centerRight || _activeResizeHandle == Alignment.topRight || _activeResizeHandle == Alignment.bottomRight) {
-      newWidth += deltaX;
-    } else if (_activeResizeHandle == Alignment.centerLeft || _activeResizeHandle == Alignment.topLeft || _activeResizeHandle == Alignment.bottomLeft) {
-      final proposedWidth = newWidth - deltaX;
-      if (proposedWidth >= minWidth) {
-        newWidth = proposedWidth;
-        newX += deltaX;
-      }
-    }
-
-    if (_activeResizeHandle == Alignment.bottomCenter || _activeResizeHandle == Alignment.bottomLeft || _activeResizeHandle == Alignment.bottomRight) {
-      newHeight += deltaY;
-    } else if (_activeResizeHandle == Alignment.topCenter || _activeResizeHandle == Alignment.topLeft || _activeResizeHandle == Alignment.topRight) {
-      final proposedHeight = newHeight - deltaY;
-      if (proposedHeight >= minHeight) {
-        newHeight = proposedHeight;
-        newY += deltaY;
-      }
-    }
-
-    newWidth = newWidth < minWidth ? minWidth : newWidth;
-    newHeight = newHeight < minHeight ? minHeight : newHeight;
-
-    _nodes[index] = node.copyWith(size: Size(newWidth, newHeight), position: Offset(newX, newY));
-    _nodesMap[_interactingNodeId!] = _nodes[index];
-    _invalidateCache(pathsOnly: true);
+    _replaceNodeAt(
+      index,
+      _nodes[index].copyWith(
+        size: Size(width, height),
+        position: Offset(
+          handle.x < 0 ? start.right - width : start.left,
+          handle.y < 0 ? start.bottom - height : start.top,
+        ),
+      ),
+    );
     _bringOverlappingNodesToFront(_interactingNodeId!);
-    notifyListeners();
+    _invalidateCache(pathsOnly: true);
+    _notifyAndBroadcast();
   }
 
   void _createNewNodeAt(Offset position) {
     final isContainer = _activeTool == ToolType.container;
-    final nodeSize = isContainer ? GraphNode.defaultContainerSize : GraphNode.defaultNodeSize;
-    final centeredPosition = Offset(position.dx - nodeSize.width / 2, position.dy - nodeSize.height / 2);
-    var nodeToAdd = GraphNode(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
-      name: isContainer ? 'New Container' : 'New Node',
+    final isTable = _activeTool == ToolType.table;
+    final nodeSize = isContainer
+        ? GraphNode.defaultContainerSize
+        : isTable
+        ? GraphNode.defaultTableSize
+        : GraphNode.defaultNodeSize;
+    final centeredPosition = Offset(
+      position.dx - nodeSize.width / 2,
+      position.dy - nodeSize.height / 2,
+    );
+    final nodeToAdd = GraphNode(
+      id: 'node_${_uuid.v4()}',
+      name: isContainer
+          ? 'New Container'
+          : isTable
+          ? 'New Table'
+          : 'New Node',
       position: centeredPosition,
-      size: nodeSize,
+      size: isTable
+          ? Size(nodeSize.width, GraphNode.tableExpandedHeight(0))
+          : nodeSize,
       oldSize: isContainer ? nodeSize : null,
       isContainer: isContainer,
+      isTable: isTable,
     );
     addNode(nodeToAdd);
-    if (isContainer) autoAdoptNodes(nodeToAdd);
+    // Un container adotta i nodi che copre, un nodo entra nel container sotto
+    _recalculateHierarchyBasedOnGeometry();
     setTool(ToolType.pointer);
     setSelection(nodeToAdd.id);
   }
@@ -1380,82 +1429,85 @@ class GraphProvider extends ChangeNotifier {
   }
 
   void _recalculateHierarchyBasedOnGeometry() {
-    Map<String, Rect> rects = {};
-    for (var n in _nodes) {
-      rects[n.id] = _getEffectiveRect(n);
-    }
+    // I nodi nascosti mantengono il padre e non possono adottare: un container
+    // collassato finirebbe altrimenti dentro uno dei suoi figli.
+    final visibleIds = visibleNodes.map((n) => n.id).toSet();
+    final containers = [
+      for (int i = 0; i < _nodes.length; i++)
+        if (_nodes[i].isContainer &&
+            !_nodes[i].isCollapsed &&
+            visibleIds.contains(_nodes[i].id))
+          (index: i, id: _nodes[i].id, rect: _getEffectiveRect(_nodes[i])),
+    ];
+    double areaOf(Rect rect) => rect.width * rect.height;
 
     for (int i = 0; i < _nodes.length; i++) {
       final node = _nodes[i];
-      if (_isNodeHiddenByCollapsedParent(node)) continue;
+      if (!visibleIds.contains(node.id)) continue;
 
+      final rect = _getEffectiveRect(node);
+      final area = areaOf(rect);
       String? newParentId;
       double minArea = double.infinity;
 
-      for (var container in _nodes) {
-        if (!container.isContainer || container.id == node.id || container.isCollapsed) continue;
-        final cRect = rects[container.id]!;
-        final nRect = rects[node.id]!;
-        final inflatedCRect = cRect.inflate(0.5);
+      for (final container in containers) {
+        final containerArea = areaOf(container.rect);
+        // Il padre deve essere più grande o, a parità, più in basso: così due
+        // container identici non si adottano a vicenda.
+        final canContain =
+            containerArea > area ||
+            (containerArea == area && container.index < i);
+        if (!canContain || containerArea >= minArea) continue;
 
-        if (inflatedCRect.contains(nRect.topLeft) && inflatedCRect.contains(nRect.bottomRight)) {
-          final area = cRect.width * cRect.height;
-          if (area < minArea) {
-            minArea = area;
-            newParentId = container.id;
-          }
+        final bounds = container.rect.inflate(0.5);
+        if (bounds.contains(rect.topLeft) &&
+            bounds.contains(rect.bottomRight)) {
+          minArea = containerArea;
+          newParentId = container.id;
         }
       }
 
-      if (newParentId != null) {
-        _nodes[i] = node.copyWith(parentId: newParentId);
-        _nodesMap[node.id] = _nodes[i];
-      } else {
-        _nodes[i] = node.copyWith(clearParent: true);
-        _nodesMap[node.id] = _nodes[i];
+      if (newParentId != node.parentId) {
+        _replaceNodeAt(
+          i,
+          node.copyWith(
+            parentId: newParentId,
+            clearParent: newParentId == null,
+          ),
+        );
       }
     }
     _enforceParentChildZOrder();
+    _invalidateCache();
   }
 
-  bool _isNodeHiddenByCollapsedParent(GraphNode node) {
-    String? currentParentId = node.parentId;
-    while (currentParentId != null) {
-      final pIndex = _nodes.indexWhere((n) => n.id == currentParentId);
-      if (pIndex == -1) break;
-      if (_nodes[pIndex].isCollapsed) return true;
-      currentParentId = _nodes[pIndex].parentId;
+  // ==========================================
+  // EXPLORER
+  // ==========================================
+  Set<String> get explorerActiveNodes => _explorer.nodes;
+
+  Set<String> get explorerActiveEdges => _explorer.edges;
+
+  /// Nodo sotto il puntatore (con i discendenti), vicini e archi che li uniscono.
+  ({Set<String> nodes, Set<String> edges}) get _explorer {
+    final hoveredId = _hoveredNodeId;
+    if (_activeTool != ToolType.explorer || hoveredId == null) {
+      return (nodes: const {}, edges: const {});
     }
-    return false;
+    return _cachedExplorer ??= _computeExplorer(hoveredId);
   }
 
-  Set<String> get explorerActiveNodes {
-    if (_activeTool != ToolType.explorer || _hoveredNodeId == null) return {};
-    Set<String> group = {_hoveredNodeId!};
-    for (var node in _nodes) if (_isAncestor(_hoveredNodeId!, node.id)) group.add(node.id);
-    Set<String> active = Set.from(group);
-    for (var edge in getAggregatedEdges()) {
-      if (group.contains(edge.sourceId)) active.add(edge.targetId);
-      if (group.contains(edge.targetId)) active.add(edge.sourceId);
+  ({Set<String> nodes, Set<String> edges}) _computeExplorer(String hoveredId) {
+    final group = _withDescendants([hoveredId]);
+    final nodes = {...group};
+    final edges = <String>{};
+    for (final edge in _edges.followedBy(getAggregatedEdges())) {
+      final fromGroup = group.contains(edge.sourceId);
+      final toGroup = group.contains(edge.targetId);
+      if (fromGroup) nodes.add(edge.targetId);
+      if (toGroup) nodes.add(edge.sourceId);
+      if (fromGroup || toGroup) edges.add(edge.id);
     }
-    for (var edge in _edges) {
-      if (group.contains(edge.sourceId)) active.add(edge.targetId);
-      if (group.contains(edge.targetId)) active.add(edge.sourceId);
-    }
-    return active;
-  }
-
-  Set<String> get explorerActiveEdges {
-    if (_activeTool != ToolType.explorer || _hoveredNodeId == null) return {};
-    Set<String> group = {_hoveredNodeId!};
-    for (var node in _nodes) if (_isAncestor(_hoveredNodeId!, node.id)) group.add(node.id);
-    Set<String> activeEdges = {};
-    for (var edge in getAggregatedEdges()) {
-      if (group.contains(edge.sourceId) || group.contains(edge.targetId)) activeEdges.add(edge.id);
-    }
-    for (var edge in _edges) {
-      if (group.contains(edge.sourceId) || group.contains(edge.targetId)) activeEdges.add(edge.id);
-    }
-    return activeEdges;
+    return (nodes: nodes, edges: edges);
   }
 }

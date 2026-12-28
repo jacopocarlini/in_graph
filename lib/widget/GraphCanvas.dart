@@ -13,7 +13,8 @@ import '../service/supabase_service.dart';
 
 class RemoteCursorWidget extends StatelessWidget {
   final UserPresence presence;
-  const RemoteCursorWidget({Key? key, required this.presence}) : super(key: key);
+  const RemoteCursorWidget({Key? key, required this.presence})
+    : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -57,13 +58,7 @@ class NodeWidgetById extends StatelessWidget {
       selector: (_, p) => p.nodesMap[id],
       builder: (context, node, _) {
         if (node == null) return const SizedBox.shrink();
-        return NodeWidget(
-          node: node,
-          onTapOut: () {
-            // Risaliamo al focus del canvas se clicchiamo fuori dal testo
-            FocusScope.of(context).requestFocus();
-          },
-        );
+        return NodeWidget(node: node);
       },
     );
   }
@@ -76,36 +71,35 @@ class GraphCanvas extends StatefulWidget {
   State<GraphCanvas> createState() => _GraphCanvasState();
 }
 
-class _GraphCanvasState extends State<GraphCanvas>
-    with SingleTickerProviderStateMixin {
+class _GraphCanvasState extends State<GraphCanvas> {
+  static const double _canvasSize = 10000;
+
   final TransformationController _transformController =
       TransformationController();
-  final FocusNode _canvasFocusNode = FocusNode();
-  AnimationController? _animationController;
 
   final ValueNotifier<int> _zoomNotifier = ValueNotifier<int>(100);
-
-  Offset? localPosition;
 
   @override
   void initState() {
     super.initState();
     _transformController.addListener(_handleTransformChanged);
-    _animationController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 200),
-    );
 
-    // Aspetta che il layout sia costruito, poi sposta la telecamera al centro dei 10000x10000
+    // Aspetta che il layout sia costruito, poi centra la telecamera
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final size = MediaQuery.of(context).size;
-      final centerX = -(10000.0 / 2) + (size.width / 2);
-      final centerY = -(10000.0 / 2) + (size.height / 2);
-
-      _transformController.value = Matrix4.identity()
-        ..translate(centerX, centerY);
+      if (mounted) _centerCanvas();
     });
+  }
+
+  /// Dimensione dell'area visibile, esclusa la toolbar.
+  Size get _viewportSize => context.size ?? MediaQuery.sizeOf(context);
+
+  void _centerCanvas() {
+    final size = _viewportSize;
+    _transformController.value = Matrix4.translationValues(
+      (size.width - _canvasSize) / 2,
+      (size.height - _canvasSize) / 2,
+      0,
+    );
   }
 
   void _handleTransformChanged() {
@@ -115,7 +109,7 @@ class _GraphCanvasState extends State<GraphCanvas>
           matrix.entry(1, 0) * matrix.entry(1, 0),
     );
     double percentage = scale * 100;
-    _zoomNotifier.value = percentage.toInt();
+    _zoomNotifier.value = percentage.round();
   }
 
   void _handleZoom(bool zoomIn) {
@@ -133,17 +127,15 @@ class _GraphCanvasState extends State<GraphCanvas>
 
     final double scaleChange = targetScale / currentScale;
 
-    // 2. Troviamo il centro dello schermo (pivot)
-    final Size size = MediaQuery.of(context).size;
-    final double pivotX = size.width / 2;
-    final double pivotY = size.height / 2;
+    // 2. Il centro dell'area visibile resta fermo durante lo zoom
+    final center = _viewportSize.center(Offset.zero);
 
     // 3. Costruiamo la matrice di zoom attorno al pivot
     // Questo equivale a: sposta il centro a 0,0 -> scala -> riporta il centro dov'era
     final Matrix4 zoomMatrix = Matrix4.identity()
-      ..translate(pivotX, pivotY)
-      ..scale(scaleChange, scaleChange, 1.0)
-      ..translate(-pivotX, -pivotY);
+      ..translateByDouble(center.dx, center.dy, 0, 1)
+      ..scaleByDouble(scaleChange, scaleChange, 1, 1)
+      ..translateByDouble(-center.dx, -center.dy, 0, 1);
 
     // 4. Moltiplichiamo la matrice di zoom PER la matrice attuale (pre-moltiplicazione)
     _transformController.value = zoomMatrix * matrix;
@@ -156,9 +148,7 @@ class _GraphCanvasState extends State<GraphCanvas>
   void dispose() {
     _transformController.removeListener(_handleTransformChanged);
     _transformController.dispose();
-    _canvasFocusNode.dispose();
-    _animationController
-        ?.dispose(); // <-- Ricordati di fare il dispose del controller dell'animazione
+    _zoomNotifier.dispose();
     super.dispose();
   }
 
@@ -178,7 +168,7 @@ class _GraphCanvasState extends State<GraphCanvas>
               children: [
                 Positioned.fill(
                   child: Focus(
-                    focusNode: _canvasFocusNode,
+                    focusNode: provider.canvasFocusNode,
                     autofocus: true,
                     onKeyEvent: (node, event) {
                       return handleShortcut(node, event, provider);
@@ -192,7 +182,7 @@ class _GraphCanvasState extends State<GraphCanvas>
                       minScale: 0.3,
                       maxScale: 3.0,
                       constrained: false,
-                      boundaryMargin: const EdgeInsets.all(10000),
+                      boundaryMargin: const EdgeInsets.all(_canvasSize),
                       child: GestureDetector(
                         // Se non siamo in modalita 'pan', consumiamo l'evento di drag (mouse)
                         // così l'InteractiveViewer non sposta la telecamera col mouse.
@@ -203,8 +193,8 @@ class _GraphCanvasState extends State<GraphCanvas>
                         child: Listener(
                           // IL CUORE DELL'INPUT CENTRALIZZATO
                           onPointerDown: (event) {
-                            if (!_canvasFocusNode.hasFocus) {
-                              _canvasFocusNode.requestFocus();
+                            if (!provider.canvasFocusNode.hasFocus) {
+                              provider.canvasFocusNode.requestFocus();
                             }
                             provider.handlePointerDown(event.localPosition);
                           },
@@ -216,8 +206,10 @@ class _GraphCanvasState extends State<GraphCanvas>
                             provider.broadcastCursor(event.localPosition);
                           },
                           onPointerUp: (event) {
-                            var message = provider.handlePointerUp(event.localPosition);
-                            if (message){
+                            final message = provider.handlePointerUp(
+                              event.localPosition,
+                            );
+                            if (message) {
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
                                   content: Text('The edge already exists'),
@@ -227,6 +219,8 @@ class _GraphCanvasState extends State<GraphCanvas>
                             }
                             provider.broadcastCursor(event.localPosition);
                           },
+                          onPointerCancel: (_) =>
+                              provider.handlePointerCancel(),
                           onPointerHover: (event) {
                             provider.updateCurrentPosition(event.localPosition);
                             provider.broadcastCursor(event.localPosition);
@@ -234,29 +228,20 @@ class _GraphCanvasState extends State<GraphCanvas>
                           child: Selector<GraphProvider, SystemMouseCursor>(
                             selector: (_, p) => buildCursor(p),
                             builder: (context, cursor, child) {
-                              return MouseRegion(
-                                cursor: cursor,
-                                child: child!,
-                              );
+                              return MouseRegion(cursor: cursor, child: child!);
                             },
                             child: RepaintBoundary(
                               key: provider.canvasBoundaryKey,
                               child: SizedBox(
-                                width: 10000,
-                                height: 10000,
+                                width: _canvasSize,
+                                height: _canvasSize,
                                 child: Stack(
                                   clipBehavior: Clip.none,
                                   children: [
                                     Selector<GraphProvider, List<String>>(
-                                      selector: (_, p) =>
-                                          p.visibleNodes.map((n) => n.id).toList(),
-                                      shouldRebuild: (prev, next) {
-                                        if (prev.length != next.length) return true;
-                                        for (int i = 0; i < prev.length; i++) {
-                                          if (prev[i] != next[i]) return true;
-                                        }
-                                        return false;
-                                      },
+                                      selector: (_, p) => p.visibleNodes
+                                          .map((n) => n.id)
+                                          .toList(),
                                       builder: (context, nodeIds, _) {
                                         return Stack(
                                           clipBehavior: Clip.none,
@@ -273,33 +258,43 @@ class _GraphCanvasState extends State<GraphCanvas>
                                       child: IgnorePointer(
                                         child: RepaintBoundary(
                                           child: CustomPaint(
-                                            painter:
-                                                EdgePainter(provider: provider),
+                                            painter: EdgePainter(
+                                              provider: provider,
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
                                     // Ghost e SelectionRect devono essere Selector granulari
-                                    Selector<GraphProvider,
-                                        ({ToolType tool, Offset? pos})>(
+                                    Selector<
+                                      GraphProvider,
+                                      ({ToolType tool, Offset? pos})
+                                    >(
                                       selector: (_, p) => (
                                         tool: p.activeTool,
-                                        pos: p.currentPosition
+                                        pos: p.currentPosition,
                                       ),
                                       builder: (context, data, _) {
                                         if (data.pos != null &&
                                             (data.tool == ToolType.node ||
-                                                data.tool == ToolType.container)) {
-                                          return buildGhost(data.tool, provider);
+                                                data.tool ==
+                                                    ToolType.container ||
+                                                data.tool == ToolType.table)) {
+                                          return buildGhost(
+                                            data.tool,
+                                            provider,
+                                          );
                                         }
                                         return const SizedBox.shrink();
                                       },
                                     ),
-                                    Selector<GraphProvider,
-                                        ({Offset? start, Offset? current})>(
+                                    Selector<
+                                      GraphProvider,
+                                      ({Offset? start, Offset? current})
+                                    >(
                                       selector: (_, p) => (
                                         start: p.startPosition,
-                                        current: p.currentPosition
+                                        current: p.currentPosition,
                                       ),
                                       builder: (context, data, _) {
                                         if (data.start != null &&
@@ -313,14 +308,22 @@ class _GraphCanvasState extends State<GraphCanvas>
                                       },
                                     ),
                                     Selector<GraphProvider, List<UserPresence>>(
-                                      selector: (_, p) =>
-                                          p.remoteUsers.values.toList(),
+                                      // Chi non ha ancora mosso il mouse non
+                                      // ha una posizione da mostrare
+                                      selector: (_, p) => p.remoteUsers.values
+                                          .where(
+                                            (u) => u.position != Offset.zero,
+                                          )
+                                          .toList(),
                                       builder: (context, users, _) {
                                         return Stack(
                                           children: users
-                                              .map((u) => RemoteCursorWidget(
+                                              .map(
+                                                (u) => RemoteCursorWidget(
                                                   key: ValueKey(u.id),
-                                                  presence: u))
+                                                  presence: u,
+                                                ),
+                                              )
                                               .toList(),
                                         );
                                       },
@@ -360,8 +363,13 @@ class _GraphCanvasState extends State<GraphCanvas>
         : SystemMouseCursors.basic;
   }
 
-  KeyEventResult handleShortcut(node, event, GraphProvider provider) {
-    if (provider.isTextEdit) return KeyEventResult.ignored;
+  KeyEventResult handleShortcut(
+    FocusNode node,
+    KeyEvent event,
+    GraphProvider provider,
+  ) {
+    // Se il focus è su un campo di testo i tasti servono a scrivere
+    if (!node.hasPrimaryFocus) return KeyEventResult.ignored;
 
     if (event is KeyUpEvent) {
       if (event.logicalKey == LogicalKeyboardKey.space) {
@@ -369,7 +377,8 @@ class _GraphCanvasState extends State<GraphCanvas>
       }
     }
     if (event is KeyDownEvent) {
-      final isControlPressed = HardwareKeyboard.instance.isControlPressed ||
+      final isControlPressed =
+          HardwareKeyboard.instance.isControlPressed ||
           HardwareKeyboard.instance.isMetaPressed;
 
       if (isControlPressed && event.logicalKey == LogicalKeyboardKey.keyC) {
@@ -389,8 +398,7 @@ class _GraphCanvasState extends State<GraphCanvas>
         provider.setTool(ToolType.pointer);
       }
       if ((event.logicalKey == LogicalKeyboardKey.backspace ||
-              event.logicalKey == LogicalKeyboardKey.delete) &&
-          !provider.isTextEdit) {
+          event.logicalKey == LogicalKeyboardKey.delete)) {
         provider.deleteSelected();
         return KeyEventResult.handled;
       }
@@ -416,14 +424,17 @@ class _GraphCanvasState extends State<GraphCanvas>
       }
       if (event.logicalKey == LogicalKeyboardKey.digit5 ||
           event.logicalKey == LogicalKeyboardKey.numpad5) {
-        provider.setTool(ToolType.edge);
-        provider.clearSelection();
+        provider.setTool(ToolType.table);
         return KeyEventResult.handled;
       }
       if (event.logicalKey == LogicalKeyboardKey.digit6 ||
           event.logicalKey == LogicalKeyboardKey.numpad6) {
+        provider.setTool(ToolType.edge);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.digit7 ||
+          event.logicalKey == LogicalKeyboardKey.numpad7) {
         provider.setTool(ToolType.explorer);
-        provider.clearSelection();
         return KeyEventResult.handled;
       }
     }
@@ -474,15 +485,7 @@ class _GraphCanvasState extends State<GraphCanvas>
                   icon: const Icon(Icons.center_focus_strong),
                   iconSize: 20,
                   onPressed: () {
-                    _animationController?.stop();
-
-                    // Ricalcoliamo il centro del canvas 10000x10000
-                    final size = MediaQuery.of(context).size;
-                    final centerX = -(10000.0 / 2) + (size.width / 2);
-                    final centerY = -(10000.0 / 2) + (size.height / 2);
-
-                    _transformController.value = Matrix4.identity()
-                      ..translate(centerX, centerY);
+                    _centerCanvas();
                     provider.setZoomScale(1.0);
                   },
                   tooltip: "Reset Zoom",
@@ -497,18 +500,24 @@ class _GraphCanvasState extends State<GraphCanvas>
 
   NodeWidget buildGhost(ToolType activeTool, GraphProvider provider) {
     final isContainer = activeTool == ToolType.container;
+    final isTable = activeTool == ToolType.table;
     Size previewSize = isContainer
         ? GraphNode.defaultContainerSize
+        : isTable
+        ? Size(
+            GraphNode.defaultTableSize.width,
+            GraphNode.tableExpandedHeight(0),
+          )
         : GraphNode.defaultNodeSize;
 
     return NodeWidget(
       isGhost: true,
-      onTapOut: () {},
       node: GraphNode(
         id: 'temp_ghost',
         name: '',
         size: previewSize,
         isContainer: isContainer,
+        isTable: isTable,
         position: Offset(
           provider.currentPosition!.dx - previewSize.width / 2,
           provider.currentPosition!.dy - previewSize.height / 2,

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:yaml/yaml.dart';
 import 'package:yaml_writer/yaml_writer.dart';
 import '../model/graph_models.dart';
@@ -48,7 +49,7 @@ class YamlService {
         'edges': parsedEdges,
       };
     } catch (e) {
-      print('Errore durante il parsing dello YAML: $e');
+      debugPrint('Errore durante il parsing dello YAML: $e');
       rethrow;
     }
   }

@@ -132,7 +132,8 @@ void main() {
       expect(
         stopwatch.elapsedMilliseconds,
         lessThan(200),
-        reason: 'Resizing 20 containers took ${stopwatch.elapsedMilliseconds}ms',
+        reason:
+            'Resizing 20 containers took ${stopwatch.elapsedMilliseconds}ms',
       );
       print('✓ Resized 20 containers in ${stopwatch.elapsedMilliseconds}ms');
     });
@@ -219,9 +220,12 @@ void main() {
       expect(
         stopwatch.elapsedMilliseconds,
         lessThan(100),
-        reason: 'Getting visible nodes 100 times took ${stopwatch.elapsedMilliseconds}ms',
+        reason:
+            'Getting visible nodes 100 times took ${stopwatch.elapsedMilliseconds}ms',
       );
-      print('✓ Got visible nodes 100 times in ${stopwatch.elapsedMilliseconds}ms');
+      print(
+        '✓ Got visible nodes 100 times in ${stopwatch.elapsedMilliseconds}ms',
+      );
     });
 
     test('Memory usage should be reasonable with large graph', () async {
@@ -251,7 +255,9 @@ void main() {
 
       expect(provider.nodes.length, 200);
       expect(provider.edges.isNotEmpty, true);
-      print('✓ Large graph created: ${provider.nodes.length} nodes, ${provider.edges.length} edges');
+      print(
+        '✓ Large graph created: ${provider.nodes.length} nodes, ${provider.edges.length} edges',
+      );
     });
 
     test('Load from graph data should be fast', () async {
@@ -269,11 +275,13 @@ void main() {
 
       final edges = <GraphEdge>[];
       for (int i = 0; i < 50; i++) {
-        edges.add(GraphEdge(
-          id: i.toString(),
-          sourceId: i.toString(),
-          targetId: ((i + 1) % 100).toString(),
-        ));
+        edges.add(
+          GraphEdge(
+            id: i.toString(),
+            sourceId: i.toString(),
+            targetId: ((i + 1) % 100).toString(),
+          ),
+        );
       }
 
       final stopwatch = Stopwatch()..start();
@@ -292,4 +300,3 @@ void main() {
     });
   });
 }
-

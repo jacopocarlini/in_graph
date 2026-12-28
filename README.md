@@ -12,6 +12,7 @@
 - **Cloud Speed**: No installation required. Access your projects from any device thanks to the power of Flutter Web.
 - **Open Source**: Built with transparency and community collaboration in mind.
 - **Dynamic Assets**: Supports a wide range of SVG icons (Azure, AWS, etc.) for technical diagrams.
+- **ER Diagrams**: Add collapsible database tables with editable name/type fields.
 
 ## 🚀 Getting Started
 

@@ -1,21 +1,21 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../model/graph_models.dart';
 import '../provider/graph_provider.dart';
+import '../util/edge_drawing.dart';
 import 'node_icon.dart';
 
 class NodeWidget extends StatefulWidget {
   final GraphNode node;
   final bool isGhost;
-  final Function onTapOut;
+  final VoidCallback? onTapOut;
 
   const NodeWidget({
     Key? key,
     required this.node,
     this.isGhost = false,
-    required this.onTapOut,
+    this.onTapOut,
   }) : super(key: key);
 
   @override
@@ -68,7 +68,8 @@ class _NodeWidgetState extends State<NodeWidget> {
     final targetWidth = node.size.width;
     final targetHeight = node.size.height;
 
-    final showTextBelow = !node.isContainer || node.isCollapsed;
+    final showTextBelow =
+        !node.isTable && (!node.isContainer || node.isCollapsed);
 
     // Determina se mostrare le maniglie di ridimensionamento
     final showResizeHandles =
@@ -119,7 +120,7 @@ class _NodeWidgetState extends State<NodeWidget> {
                       child: Container(
                         decoration: BoxDecoration(
                           border: Border.all(
-                            color: Colors.blue.withOpacity(0.6),
+                            color: Colors.blue.withValues(alpha: 0.6),
                             width: 2.0,
                           ),
                           borderRadius: BorderRadius.circular(19),
@@ -363,11 +364,159 @@ class _NodeWidgetState extends State<NodeWidget> {
   }
 
   Widget buildNode(GraphNode node, BuildContext context) {
+    if (node.isTable) {
+      return _buildTable(node, context);
+    }
+
     if (node.isContainer && !node.isCollapsed) {
       return buildExpanded(node, context);
     } else {
       return buildCollapse(node, context);
     }
+  }
+
+  Widget _buildTable(GraphNode node, BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: GraphNode.tableHeaderHeight,
+          padding: const EdgeInsets.only(left: 10, right: 4),
+          decoration: BoxDecoration(
+            color: node.color.withValues(alpha: 0.12),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.table_chart_outlined, size: 18, color: node.color),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _InlineNodeTextEditor(
+                  key: ValueKey('${node.id}-table-name'),
+                  value: node.name,
+                  hint: 'Table',
+                  style: const TextStyle(
+                    color: Colors.black87,
+                    fontSize: 13,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  onChanged: (value) => context
+                      .read<GraphProvider>()
+                      .updateNameNode(node.id, value),
+                ),
+              ),
+              IconButton(
+                key: ValueKey('${node.id}-table-toggle'),
+                tooltip: node.isTableExpanded
+                    ? 'Collapse table'
+                    : 'Expand table',
+                onPressed: () =>
+                    context.read<GraphProvider>().toggleTableExpansion(node.id),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(
+                  width: 32,
+                  height: 32,
+                ),
+                icon: Icon(
+                  node.isTableExpanded ? Icons.expand_less : Icons.expand_more,
+                  size: 20,
+                  color: Colors.grey.shade700,
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (node.isTableExpanded) ...[
+          _buildTableRow(node: node, index: -1, field: null, isHeader: true),
+          ...node.tableFields.asMap().entries.map(
+            (entry) => _buildTableRow(
+              node: node,
+              index: entry.key,
+              field: entry.value,
+            ),
+          ),
+          SizedBox(
+            height: GraphNode.tableAddFieldRowHeight,
+            child: TextButton.icon(
+              key: ValueKey('${node.id}-add-field'),
+              onPressed: () =>
+                  context.read<GraphProvider>().addTableField(node.id),
+              icon: const Icon(Icons.add, size: 16),
+              label: const Text('Add field'),
+              style: TextButton.styleFrom(
+                padding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                textStyle: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildTableRow({
+    required GraphNode node,
+    required int index,
+    required GraphTableField? field,
+    bool isHeader = false,
+  }) {
+    final color = isHeader ? Colors.grey.shade100 : Colors.white;
+    final textStyle = TextStyle(
+      color: isHeader ? Colors.black54 : Colors.black87,
+      fontSize: 12,
+      fontWeight: isHeader ? FontWeight.w600 : FontWeight.normal,
+    );
+
+    return Container(
+      height: isHeader
+          ? GraphNode.tableColumnHeaderHeight
+          : GraphNode.tableFieldRowHeight,
+      decoration: BoxDecoration(
+        color: color,
+        border: Border(top: BorderSide(color: Colors.grey.shade200)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: isHeader
+                  ? Text('Name', style: textStyle)
+                  : _InlineNodeTextEditor(
+                      key: ValueKey('${node.id}-field-$index-name'),
+                      value: field!.name,
+                      hint: 'Field name',
+                      style: textStyle,
+                      onChanged: (value) => context
+                          .read<GraphProvider>()
+                          .editTableField(node.id, index, name: value),
+                    ),
+            ),
+          ),
+          Container(width: 1, color: Colors.grey.shade200),
+          Expanded(
+            flex: 2,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: isHeader
+                  ? Text('Type', style: textStyle)
+                  : _InlineNodeTextEditor(
+                      key: ValueKey('${node.id}-field-$index-type'),
+                      value: field!.type,
+                      hint: 'Type',
+                      style: textStyle,
+                      onChanged: (value) => context
+                          .read<GraphProvider>()
+                          .editTableField(node.id, index, type: value),
+                    ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Stack buildCollapse(GraphNode node, BuildContext context) {
@@ -416,22 +565,16 @@ class _NodeWidgetState extends State<NodeWidget> {
   Widget _buildTextField(BuildContext context) {
     final provider = context.read<GraphProvider>();
     var containerCollapsed =
-        widget.node.isContainer && !widget.node.isCollapsed;
+        (widget.node.isContainer && !widget.node.isCollapsed) ||
+        widget.node.isTable;
     return TextField(
       controller: _nameController,
       onTap: () => provider.setIsTextEdit(true),
       onTapOutside: (_) {
-        provider.setIsTextEdit(false);
-        _textFocusNode.unfocus();
-        FocusScope.of(context).unfocus();
-        widget.onTapOut();
+        provider.endTextEdit();
+        widget.onTapOut?.call();
       },
-      onEditingComplete: () {
-        _textFocusNode.unfocus();
-      },
-      onSubmitted: (_) {
-        _textFocusNode.unfocus();
-      },
+      onSubmitted: (_) => provider.endTextEdit(),
       onChanged: (val) => provider.updateNameNode(widget.node.id, val),
       focusNode: _textFocusNode,
       textAlign: containerCollapsed ? TextAlign.left : TextAlign.center,
@@ -440,7 +583,11 @@ class _NodeWidgetState extends State<NodeWidget> {
         isDense: true,
         contentPadding: EdgeInsets.zero,
         border: InputBorder.none,
-        hintText: widget.node.isContainer ? 'Container' : 'Node',
+        hintText: widget.node.isTable
+            ? 'Table'
+            : widget.node.isContainer
+            ? 'Container'
+            : 'Node',
         // FIX: Hint text in grigio chiaro
         hintStyle: TextStyle(
           color: Colors.grey.shade400, // Colore grigio chiaro per l'hint
@@ -452,6 +599,72 @@ class _NodeWidgetState extends State<NodeWidget> {
         fontWeight: FontWeight.bold,
         fontSize: 13,
       ),
+    );
+  }
+}
+
+class _InlineNodeTextEditor extends StatefulWidget {
+  final String value;
+  final String hint;
+  final TextStyle style;
+  final ValueChanged<String> onChanged;
+
+  const _InlineNodeTextEditor({
+    super.key,
+    required this.value,
+    required this.hint,
+    required this.style,
+    required this.onChanged,
+  });
+
+  @override
+  State<_InlineNodeTextEditor> createState() => _InlineNodeTextEditorState();
+}
+
+class _InlineNodeTextEditorState extends State<_InlineNodeTextEditor> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.value);
+  }
+
+  @override
+  void didUpdateWidget(covariant _InlineNodeTextEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && _controller.text != widget.value) {
+      _controller.value = TextEditingValue(
+        text: widget.value,
+        selection: TextSelection.collapsed(offset: widget.value.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.read<GraphProvider>();
+    return TextField(
+      controller: _controller,
+      maxLines: 1,
+      style: widget.style,
+      decoration: InputDecoration(
+        hintText: widget.hint,
+        hintStyle: widget.style.copyWith(color: Colors.grey.shade400),
+        isDense: true,
+        contentPadding: EdgeInsets.zero,
+        border: InputBorder.none,
+      ),
+      onTap: () => provider.setIsTextEdit(true),
+      onTapOutside: (_) => provider.endTextEdit(),
+      onSubmitted: (_) => provider.endTextEdit(),
+      onChanged: widget.onChanged,
     );
   }
 }
@@ -485,18 +698,7 @@ class DashedBorderPainter extends CustomPainter {
 
     final Path path = Path()..addRRect(rrect);
 
-    final Path dashedPath = Path();
-    for (final PathMetric metric in path.computeMetrics()) {
-      double distance = 0.0;
-      while (distance < metric.length) {
-        dashedPath.addPath(
-          metric.extractPath(distance, distance + dashWidth),
-          Offset.zero,
-        );
-        distance += dashWidth + dashSpace;
-      }
-    }
-    canvas.drawPath(dashedPath, paint);
+    canvas.drawPath(EdgeDrawing.dashed(path, dashWidth, dashSpace), paint);
   }
 
   @override
