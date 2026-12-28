@@ -21,7 +21,7 @@ class LayersPanel extends StatelessWidget {
         border: Border(left: BorderSide(color: Colors.grey.shade300, width: 1)),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.05),
+            color: Colors.black.withValues(alpha: 0.05),
             blurRadius: 10,
             offset: const Offset(-2, 0),
           ),
@@ -103,7 +103,7 @@ class LayersPanel extends StatelessWidget {
   }) {
     return Material(
       key: key,
-      color: isSelected ? Colors.blue.withOpacity(0.1) : Colors.transparent,
+      color: isSelected ? Colors.blue.withValues(alpha: 0.1) : Colors.transparent,
       child: InkWell(
         onTap: () {
           // Seleziona il nodo cliccato
@@ -119,7 +119,11 @@ class LayersPanel extends StatelessWidget {
           child: Row(
             children: [
               Icon(
-                node.isContainer ? Icons.folder : Icons.widgets,
+                node.isTable
+                    ? Icons.table_chart_outlined
+                    : node.isContainer
+                    ? Icons.folder
+                    : Icons.widgets,
                 size: 18,
                 color: isSelected ? Colors.blue : Colors.grey.shade600,
               ),

@@ -16,8 +16,11 @@ class EditorToolbar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final provider = context.watch<GraphProvider>();
-    final activeTool = provider.activeTool;
+    // select e non watch: il provider notifica a ogni movimento del mouse
+    final provider = context.read<GraphProvider>();
+    final activeTool = context.select<GraphProvider, ToolType>(
+      (p) => p.activeTool,
+    );
 
     return Container(
       color: Colors.white,
@@ -26,7 +29,7 @@ class EditorToolbar extends StatelessWidget {
         children: [
           Align(
             alignment: Alignment.centerLeft,
-            child: _CollaboratorsList(provider: provider),
+            child: const _CollaboratorsList(),
           ),
           Align(
             alignment: Alignment.center,
@@ -63,9 +66,16 @@ class EditorToolbar extends StatelessWidget {
                   onTap: () => provider.handleToolChange(ToolType.container),
                 ),
                 _ToolButton(
+                  icon: Icons.table_chart_outlined,
+                  label: 'Table',
+                  shortcut: '5',
+                  isActive: activeTool == ToolType.table,
+                  onTap: () => provider.handleToolChange(ToolType.table),
+                ),
+                _ToolButton(
                   icon: Icons.arrow_right_alt_rounded,
                   label: 'Edge',
-                  shortcut: '5',
+                  shortcut: '6',
                   isActive: activeTool == ToolType.edge,
                   onTap: () => provider.handleToolChange(ToolType.edge),
                 ),
@@ -73,7 +83,7 @@ class EditorToolbar extends StatelessWidget {
                 _ToolButton(
                   icon: Symbols.graph_5,
                   label: 'Explorer',
-                  shortcut: '6',
+                  shortcut: '7',
                   isActive: activeTool == ToolType.explorer,
                   onTap: () => provider.handleToolChange(ToolType.explorer),
                 ),
@@ -98,12 +108,17 @@ class EditorToolbar extends StatelessWidget {
 }
 
 class _CollaboratorsList extends StatelessWidget {
-  final GraphProvider provider;
-  const _CollaboratorsList({required this.provider});
+  const _CollaboratorsList();
 
   @override
   Widget build(BuildContext context) {
-    final users = provider.remoteUsers.values.toList();
+    final users = context
+        .select<GraphProvider, List<({String name, Color color})>>(
+          (p) => [
+            for (final u in p.remoteUsers.values)
+              (name: u.name, color: u.color),
+          ],
+        );
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -112,10 +127,12 @@ class _CollaboratorsList extends StatelessWidget {
           color: CollaborationManager.myColor,
           isMe: true,
         ),
-        ...users.map((u) => Padding(
-              padding: const EdgeInsets.only(left: 4.0),
-              child: _UserAvatar(name: u.name, color: u.color),
-            )),
+        ...users.map(
+          (u) => Padding(
+            padding: const EdgeInsets.only(left: 4.0),
+            child: _UserAvatar(name: u.name, color: u.color),
+          ),
+        ),
       ],
     );
   }
@@ -143,9 +160,9 @@ class _UserAvatar extends StatelessWidget {
         ),
         child: CircleAvatar(
           radius: 16,
-          backgroundColor: color.withOpacity(0.2),
+          backgroundColor: color.withValues(alpha: 0.2),
           child: Text(
-            name.substring(0, 1).toUpperCase(),
+            name.isEmpty ? '?' : name.characters.first.toUpperCase(),
             style: TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.bold,
@@ -179,17 +196,27 @@ class _ShareButtonState extends State<_ShareButton> {
           )
         : FilledButton.icon(
             onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
               setState(() => _isLoading = true);
               final id = await widget.provider.createShareLink();
+              if (!mounted) return;
               setState(() => _isLoading = false);
 
-              if (id != null && mounted) {
-                final link = "${Uri.base.origin}${Uri.base.path}?v=$id";
-                await Clipboard.setData(ClipboardData(text: link));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Link di condivisione copiato!')),
+              if (id == null) {
+                messenger.showSnackBar(
+                  const SnackBar(
+                    content: Text('Impossibile condividere il grafo'),
+                  ),
                 );
+                return;
               }
+              final link = Uri.base.replace(queryParameters: {'v': id});
+              await Clipboard.setData(
+                ClipboardData(text: link.removeFragment().toString()),
+              );
+              messenger.showSnackBar(
+                const SnackBar(content: Text('Link di condivisione copiato!')),
+              );
             },
             style: FilledButton.styleFrom(
               backgroundColor: Colors.blue,
@@ -206,48 +233,66 @@ class _ExportImportMenu extends StatelessWidget {
 
   const _ExportImportMenu({required this.provider});
 
+  Future<void> _run(String value) async {
+    if (value == 'export_yaml') {
+      final yaml = YamlService.encodeGraph(provider.nodes, provider.edges);
+      await FileExportService.saveStringFile(
+        content: yaml,
+        fileName: 'graph.yaml',
+        extension: 'yaml',
+      );
+    } else if (value == 'import_yaml') {
+      final yaml = await FileExportService.pickAndReadFile(
+        allowedExtensions: ['yaml', 'yml'],
+      );
+      if (yaml != null) {
+        final data = YamlService.decodeGraph(yaml);
+        provider.loadFromGraphData(
+          data['nodes'] as List<GraphNode>,
+          data['edges'] as List<GraphEdge>,
+        );
+      }
+    } else if (value == 'export_png') {
+      final bytes = await PngExportService.captureAsPng(
+        provider,
+        pixelRatio: 2.0,
+      );
+      if (bytes != null) {
+        await FileExportService.saveBytesFile(
+          bytes: bytes,
+          fileName: 'graph.png',
+          extension: 'png',
+        );
+      }
+    } else if (value == 'export_svg') {
+      final svg = SvgExportService.exportAsSvg(provider);
+      await FileExportService.saveStringFile(
+        content: svg,
+        fileName: 'graph.svg',
+        extension: 'svg',
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopupMenuButton<String>(
       icon: const Icon(Icons.import_export),
       tooltip: 'Export/Import',
       onSelected: (value) async {
-        if (value == 'export_yaml') {
-          final yaml = YamlService.encodeGraph(provider.nodes, provider.edges);
-          await FileExportService.saveStringFile(
-            content: yaml,
-            fileName: 'graph.yaml',
-            extension: 'yaml',
-          );
-        } else if (value == 'import_yaml') {
-          final yaml = await FileExportService.pickAndReadFile(
-            allowedExtensions: ['yaml', 'yml'],
-          );
-          if (yaml != null) {
-            final data = YamlService.decodeGraph(yaml);
-            provider.loadFromGraphData(
-              data['nodes'] as List<GraphNode>,
-              data['edges'] as List<GraphEdge>,
-            );
-          }
-        } else if (value == 'export_png') {
-          final bytes = await PngExportService.captureAsPng(
-            provider,
-            pixelRatio: 2.0,
-          );
-          if (bytes != null) {
-            await FileExportService.saveBytesFile(
-              bytes: bytes,
-              fileName: 'graph.png',
-              extension: 'png',
-            );
-          }
-        } else if (value == 'export_svg') {
-          final svg = SvgExportService.exportAsSvg(provider);
-          await FileExportService.saveStringFile(
-            content: svg,
-            fileName: 'graph.svg',
-            extension: 'svg',
+        final messenger = ScaffoldMessenger.of(context);
+        try {
+          await _run(value);
+        } catch (e) {
+          debugPrint('Export/import failed: $e');
+          messenger.showSnackBar(
+            SnackBar(
+              content: Text(
+                value == 'import_yaml'
+                    ? 'The file is not a valid graph'
+                    : 'Export failed',
+              ),
+            ),
           );
         }
       },
@@ -328,6 +373,8 @@ class _ToolButton extends StatelessWidget {
               const SizedBox(height: 4),
               Text(
                 label,
+                maxLines: 1,
+                softWrap: false,
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: isActive ? FontWeight.bold : FontWeight.normal,

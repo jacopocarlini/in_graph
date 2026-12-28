@@ -12,7 +12,10 @@ class EditorScreen extends StatelessWidget {
       body: Column(
         children: [
           // --- TOOLBAR SUPERIORE ---
-          const SizedBox(height: 80, child: EditorToolbar()),
+          const SizedBox(
+            height: 80,
+            child: EditorToolbar(key: Key('editor_toolbar')),
+          ),
 
           // --- DIVISORE ORIZZONTALE ---
           const Divider(height: 1, thickness: 1, color: Colors.black12),
@@ -26,7 +29,7 @@ class EditorScreen extends StatelessWidget {
                   left: 0,
                   top: 0,
                   bottom: 0,
-                  child: GraphTreeSidebar(),
+                  child: GraphTreeSidebar(key: Key('graph_tree_sidebar')),
                 ),
               ],
             ),

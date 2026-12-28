@@ -1,38 +1,42 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:in_graph/main.dart';
+import 'package:in_graph/screen/EditorScreen.dart';
 import 'package:in_graph/provider/graph_provider.dart';
 import 'package:in_graph/model/graph_models.dart';
-import 'package:provider/provider.dart';
+
+import 'support/test_app.dart';
 
 void main() {
   group('EditorScreen Widget Tests', () {
     testWidgets('App loads successfully', (WidgetTester tester) async {
-      await tester.binding.window.physicalSizeTestValue = const Size(1920, 1080);
-      addTearDown(tester.binding.window.clearPhysicalSizeTestValue);
+      useScreen(tester, const Size(1920, 1080));
 
-      await tester.pumpWidget(const MainGraphApp());
+      await tester.pumpWidget(testApp());
 
       expect(find.byType(MainGraphApp), findsOneWidget);
       expect(find.byType(Material), findsWidgets);
     });
 
     testWidgets('Toolbar is visible', (WidgetTester tester) async {
-      await tester.pumpWidget(const MainGraphApp());
+      useScreen(tester, const Size(1920, 1080));
+      await tester.pumpWidget(testApp());
 
       expect(find.byKey(const Key('editor_toolbar')), findsOneWidget);
     });
 
     testWidgets('Canvas is visible', (WidgetTester tester) async {
-      await tester.pumpWidget(const MainGraphApp());
+      useScreen(tester, const Size(1920, 1080));
+      await tester.pumpWidget(testApp());
 
       // Cerca il canvas
       await tester.pumpAndSettle();
-      expect(find.byType(Scaffold), findsOneWidget);
+      expect(find.byType(EditorScreen), findsOneWidget);
     });
 
     testWidgets('Sidebar is visible', (WidgetTester tester) async {
-      await tester.pumpWidget(const MainGraphApp());
+      useScreen(tester, const Size(1920, 1080));
+      await tester.pumpWidget(testApp());
 
       expect(find.byKey(const Key('graph_tree_sidebar')), findsOneWidget);
     });
@@ -281,4 +285,3 @@ void main() {
     });
   });
 }
-

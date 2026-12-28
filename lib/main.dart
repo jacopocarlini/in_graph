@@ -6,8 +6,13 @@ import 'service/supabase_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  
-  await SupabaseService.initialize();
+
+  // Senza collaborazione l'editor resta comunque utilizzabile
+  try {
+    await SupabaseService.initialize();
+  } catch (e) {
+    debugPrint('Error initializing Supabase: $e');
+  }
 
   runApp(
     ChangeNotifierProvider(
@@ -25,15 +30,20 @@ class MainGraphApp extends StatefulWidget {
 }
 
 class _MainGraphAppState extends State<MainGraphApp> {
+  final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+
   @override
   void initState() {
     super.initState();
     // Gestione caricamento grafo da URL
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final uri = Uri.base;
-      final graphId = uri.queryParameters['v'];
-      if (graphId != null) {
-        Provider.of<GraphProvider>(context, listen: false).loadGraph(graphId);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final graphId = Uri.base.queryParameters['v'];
+      if (graphId == null) return;
+      final loaded = await context.read<GraphProvider>().loadGraph(graphId);
+      if (!loaded) {
+        _messengerKey.currentState?.showSnackBar(
+          const SnackBar(content: Text('Unable to load the shared graph')),
+        );
       }
     });
   }
@@ -41,6 +51,7 @@ class _MainGraphAppState extends State<MainGraphApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      scaffoldMessengerKey: _messengerKey,
       title: 'In Graph Editor',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(

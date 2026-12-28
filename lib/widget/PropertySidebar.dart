@@ -5,7 +5,6 @@ import '../provider/graph_provider.dart';
 import '../util/azure_icon_catalog.dart';
 import 'azure_icon_picker_dialog.dart';
 import 'node_icon.dart';
-import 'package:material_symbols_icons/symbols.dart';
 
 class PropertySidebar extends StatefulWidget {
   const PropertySidebar({Key? key}) : super(key: key);
@@ -26,6 +25,8 @@ class _PropertySidebarState extends State<PropertySidebar> {
     }
 
     final isEdge = selectedEdgeIds.isNotEmpty;
+    final node = isEdge ? null : provider.nodesMap[selection.first];
+    if (!isEdge && node == null) return const SizedBox.shrink();
 
     return Container(
       width: 280,
@@ -34,7 +35,7 @@ class _PropertySidebarState extends State<PropertySidebar> {
         border: Border(left: BorderSide(color: Colors.grey.shade300)),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.05),
+            color: Colors.black.withValues(alpha: 0.05),
             blurRadius: 10,
             offset: const Offset(-5, 0),
           ),
@@ -42,13 +43,11 @@ class _PropertySidebarState extends State<PropertySidebar> {
       ),
       child: isEdge
           ? _buildEdgeSidebar(provider, selectedEdgeIds.first)
-          : _buildNodeSidebar(provider, selection.first),
+          : _buildNodeSidebar(provider, node!),
     );
   }
 
-  Widget _buildNodeSidebar(GraphProvider provider, String nodeId) {
-    final node = provider.nodes.firstWhere((n) => n.id == nodeId);
-
+  Widget _buildNodeSidebar(GraphProvider provider, GraphNode node) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -56,7 +55,11 @@ class _PropertySidebarState extends State<PropertySidebar> {
           padding: const EdgeInsets.all(16.0),
           child: Text(
             node.name.isEmpty
-                ? (node.isContainer ? "Container" : "Node")
+                ? (node.isTable
+                      ? "Table"
+                      : node.isContainer
+                      ? "Container"
+                      : "Node")
                 : node.name,
             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
           ),
@@ -66,9 +69,23 @@ class _PropertySidebarState extends State<PropertySidebar> {
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              _buildSectionTitle("Icon"),
-              const SizedBox(height: 8),
-              _buildIconSelector(node, provider),
+              if (node.isTable) ...[
+                _buildSectionTitle("Table name"),
+                const SizedBox(height: 8),
+                _TableNameEditor(
+                  key: ValueKey(node.id),
+                  node: node,
+                  provider: provider,
+                ),
+                const SizedBox(height: 20),
+                _buildSectionTitle("Fields"),
+                const SizedBox(height: 8),
+                _buildTableFieldsEditor(node, provider),
+              ] else ...[
+                _buildSectionTitle("Icon"),
+                const SizedBox(height: 8),
+                _buildIconSelector(node, provider),
+              ],
               const SizedBox(height: 24),
               _buildSectionTitle("Style"),
               const SizedBox(height: 16),
@@ -86,30 +103,44 @@ class _PropertySidebarState extends State<PropertySidebar> {
     );
   }
 
-  Widget _buildEdgeSidebar(GraphProvider provider, String edgeId) {
-    final aggregatedEdges = provider.getAggregatedEdges();
+  Widget _buildTableFieldsEditor(GraphNode node, GraphProvider provider) {
+    return Column(
+      children: [
+        for (var index = 0; index < node.tableFields.length; index++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _TableFieldEditor(
+              key: ValueKey('${node.id}-$index'),
+              nodeId: node.id,
+              index: index,
+              field: node.tableFields[index],
+              provider: provider,
+            ),
+          ),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: () => provider.addTableField(node.id),
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text('Add field'),
+          ),
+        ),
+      ],
+    );
+  }
 
-    GraphEdge? edge;
-    try {
-      // Cerchiamo prima tra quelli aggregati (quelli visibili a video)
-      edge = aggregatedEdges.firstWhere((e) => e.id == edgeId);
-    } catch (_) {
-      try {
-        // Poi tra quelli reali (nel caso fosse un riferimento diretto)
-        edge = provider.edges.firstWhere((e) => e.id == edgeId);
-      } catch (_) {
-        edge = null;
-      }
-    }
+  Widget _buildEdgeSidebar(GraphProvider provider, String edgeId) {
+    // Prima gli archi aggregati (quelli a video), poi quelli reali
+    final edge = <GraphEdge>[
+      ...provider.getAggregatedEdges(),
+      ...provider.edges,
+    ].where((e) => e.id == edgeId).firstOrNull;
 
     if (edge == null) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(16.0),
-          child: Text(
-            "Select an item",
-            style: TextStyle(color: Colors.grey),
-          ),
+          child: Text("Select an item", style: TextStyle(color: Colors.grey)),
         ),
       );
     }
@@ -154,6 +185,169 @@ class _PropertySidebarState extends State<PropertySidebar> {
       key: ValueKey(edge.id),
       edge: edge,
       provider: provider,
+    );
+  }
+}
+
+class _TableNameEditor extends StatefulWidget {
+  final GraphNode node;
+  final GraphProvider provider;
+
+  const _TableNameEditor({
+    super.key,
+    required this.node,
+    required this.provider,
+  });
+
+  @override
+  State<_TableNameEditor> createState() => _TableNameEditorState();
+}
+
+class _TableNameEditorState extends State<_TableNameEditor> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.node.name);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TableNameEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.node.name != widget.node.name &&
+        _controller.text != widget.node.name) {
+      _controller.text = widget.node.name;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      decoration: const InputDecoration(
+        hintText: 'Table name',
+        isDense: true,
+        border: OutlineInputBorder(),
+      ),
+      onTap: () => widget.provider.setIsTextEdit(true),
+      onTapOutside: (_) => widget.provider.endTextEdit(),
+      onSubmitted: (_) => widget.provider.endTextEdit(),
+      onChanged: (value) =>
+          widget.provider.updateNameNode(widget.node.id, value),
+    );
+  }
+}
+
+class _TableFieldEditor extends StatefulWidget {
+  final String nodeId;
+  final int index;
+  final GraphTableField field;
+  final GraphProvider provider;
+
+  const _TableFieldEditor({
+    super.key,
+    required this.nodeId,
+    required this.index,
+    required this.field,
+    required this.provider,
+  });
+
+  @override
+  State<_TableFieldEditor> createState() => _TableFieldEditorState();
+}
+
+class _TableFieldEditorState extends State<_TableFieldEditor> {
+  late final TextEditingController _nameController;
+  late final TextEditingController _typeController;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.field.name);
+    _typeController = TextEditingController(text: widget.field.type);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TableFieldEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.field.name != widget.field.name &&
+        _nameController.text != widget.field.name) {
+      _nameController.text = widget.field.name;
+    }
+    if (oldWidget.field.type != widget.field.type &&
+        _typeController.text != widget.field.type) {
+      _typeController.text = widget.field.type;
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _typeController.dispose();
+    super.dispose();
+  }
+
+  void _updateField({String? name, String? type}) {
+    widget.provider.editTableField(
+      widget.nodeId,
+      widget.index,
+      name: name,
+      type: type,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          flex: 3,
+          child: TextField(
+            controller: _nameController,
+            decoration: const InputDecoration(
+              labelText: 'Name',
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+            onTap: () => widget.provider.setIsTextEdit(true),
+            onTapOutside: (_) => widget.provider.endTextEdit(),
+            onSubmitted: (_) => widget.provider.endTextEdit(),
+            onChanged: (value) => _updateField(name: value),
+          ),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          flex: 2,
+          child: TextField(
+            controller: _typeController,
+            decoration: const InputDecoration(
+              labelText: 'Type',
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+            onTap: () => widget.provider.setIsTextEdit(true),
+            onTapOutside: (_) => widget.provider.endTextEdit(),
+            onSubmitted: (_) => widget.provider.endTextEdit(),
+            onChanged: (value) => _updateField(type: value),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Remove field',
+          onPressed: () {
+            widget.provider.setIsTextEdit(false);
+            widget.provider.removeTableField(widget.nodeId, widget.index);
+          },
+          icon: const Icon(Icons.close, size: 18),
+          visualDensity: VisualDensity.compact,
+        ),
+      ],
     );
   }
 }
@@ -212,10 +406,8 @@ class _EdgeLabelInputState extends State<_EdgeLabelInput> {
       style: const TextStyle(fontSize: 13),
       onChanged: (val) => widget.provider.updateEdgeLabel(widget.edge.id, val),
       onTap: () => widget.provider.setIsTextEdit(true),
-      onTapOutside: (_) {
-        widget.provider.setIsTextEdit(false);
-        FocusScope.of(context).unfocus();
-      },
+      onTapOutside: (_) => widget.provider.endTextEdit(),
+      onSubmitted: (_) => widget.provider.endTextEdit(),
     );
   }
 }
@@ -520,7 +712,7 @@ Widget _buildNodeColorSelector(GraphNode node, GraphProvider provider) {
             runSpacing: 6,
             alignment: WrapAlignment.end,
             children: colors.map((color) {
-              final isSelected = node.color.value == color.value;
+              final isSelected = node.color.toARGB32() == color.toARGB32();
               return GestureDetector(
                 onTap: () => provider.updateNodeColor(node.id, color),
                 child: Container(
@@ -577,7 +769,7 @@ Widget _buildEdgeColorSelector(GraphEdge edge, GraphProvider provider) {
             runSpacing: 6,
             alignment: WrapAlignment.end,
             children: colors.map((color) {
-              final isSelected = edge.color.value == color.value;
+              final isSelected = edge.color.toARGB32() == color.toARGB32();
               return GestureDetector(
                 onTap: () => provider.updateEdgeColor(edge.id, color),
                 child: Container(
@@ -748,12 +940,17 @@ Widget _buildToggleOption(
         color: isSelected ? Colors.white : Colors.grey.shade50,
         border: Border.all(
           color: isSelected
-              ? Colors.blue.withOpacity(0.5)
+              ? Colors.blue.withValues(alpha: 0.5)
               : Colors.grey.shade300,
         ),
         borderRadius: BorderRadius.circular(6),
         boxShadow: isSelected
-            ? [BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 4)]
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.05),
+                  blurRadius: 4,
+                ),
+              ]
             : null,
       ),
       child: Row(
@@ -782,33 +979,8 @@ Widget _buildLayeringList(GraphProvider provider) {
   final selection = provider.selection;
   if (selection.isEmpty) return const SizedBox.shrink();
 
-  // 1. Identifichiamo tutti i nodi "parenti" (antenati e discendenti) dei selezionati
-  final Set<String> relatedIds = {};
-
-  void collectHierarchy(String nodeId) {
-    if (relatedIds.contains(nodeId)) return;
-    relatedIds.add(nodeId);
-
-    // Risaliamo verso l'alto (Padri/Antenati)
-    final node = provider.nodes.cast<GraphNode?>().firstWhere(
-      (n) => n?.id == nodeId,
-      orElse: () => null,
-    );
-    if (node?.parentId != null) {
-      collectHierarchy(node!.parentId!);
-    }
-
-    // Scendiamo verso il basso (Figli/Discendenti)
-    for (var n in provider.nodes) {
-      if (n.parentId == nodeId) {
-        collectHierarchy(n.id);
-      }
-    }
-  }
-
-  for (var id in selection) {
-    collectHierarchy(id);
-  }
+  // 1. L'intera gerarchia dei selezionati: dalla radice a tutti i discendenti
+  final relatedIds = provider.hierarchyOf(selection);
 
   // 2. Filtriamo la lista dei nodi del provider mantenendo l'ordine di Z-Index (dal primo piano allo sfondo)
   final filteredNodes = provider.nodes.reversed
@@ -822,16 +994,16 @@ Widget _buildLayeringList(GraphProvider provider) {
     // Disabilitiamo le maniglie di default
     itemCount: filteredNodes.length,
     onReorder: (oldIndex, newIndex) {
-      if (oldIndex < newIndex) newIndex -= 1;
+      // newIndex è la posizione prima della rimozione, come per reorderNodes
+      final movesDown = oldIndex < newIndex;
+      final target = filteredNodes[movesDown ? newIndex - 1 : newIndex];
+      final allNodes = provider.nodes.reversed.toList();
+      final targetIndex = allNodes.indexOf(target);
 
-      final nodeToMove = filteredNodes[oldIndex];
-      final targetNode = filteredNodes[newIndex];
-
-      final List<GraphNode> allNodesReversed = provider.nodes.reversed.toList();
-      final int visualOldIndex = allNodesReversed.indexOf(nodeToMove);
-      final int visualNewIndex = allNodesReversed.indexOf(targetNode);
-
-      provider.reorderNodes(visualOldIndex, visualNewIndex);
+      provider.reorderNodes(
+        allNodes.indexOf(filteredNodes[oldIndex]),
+        movesDown ? targetIndex + 1 : targetIndex,
+      );
     },
     itemBuilder: (context, index) {
       final n = filteredNodes[index];
@@ -843,10 +1015,12 @@ Widget _buildLayeringList(GraphProvider provider) {
           margin: const EdgeInsets.only(bottom: 6),
           padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
-            color: isSelected ? Colors.blue.withOpacity(0.05) : Colors.white,
+            color: isSelected
+                ? Colors.blue.withValues(alpha: 0.05)
+                : Colors.white,
             border: Border.all(
               color: isSelected
-                  ? Colors.blue.withOpacity(0.3)
+                  ? Colors.blue.withValues(alpha: 0.3)
                   : Colors.grey.shade200,
             ),
             borderRadius: BorderRadius.circular(8),
@@ -861,7 +1035,11 @@ Widget _buildLayeringList(GraphProvider provider) {
                   children: [
                     Text(
                       n.name.isEmpty
-                          ? (n.isContainer ? "Container" : "Node")
+                          ? (n.isTable
+                                ? "Table"
+                                : n.isContainer
+                                ? "Container"
+                                : "Node")
                           : n.name,
                       style: const TextStyle(
                         fontSize: 12,
@@ -869,7 +1047,11 @@ Widget _buildLayeringList(GraphProvider provider) {
                       ),
                     ),
                     Text(
-                      n.isContainer ? "CONTAINER" : "ICON",
+                      n.isTable
+                          ? "TABLE"
+                          : n.isContainer
+                          ? "CONTAINER"
+                          : "ICON",
                       style: const TextStyle(fontSize: 10, color: Colors.grey),
                     ),
                   ],
@@ -878,7 +1060,12 @@ Widget _buildLayeringList(GraphProvider provider) {
               // Icona del nodo a destra (rimossa l'icona di trascinamento duplicata)
               NodeIcon(
                 materialIcon:
-                    n.icon ?? (n.isContainer ? Icons.folder : Icons.widgets),
+                    n.icon ??
+                    (n.isTable
+                        ? Icons.table_chart_outlined
+                        : n.isContainer
+                        ? Icons.folder
+                        : Icons.widgets),
                 iconAssetPath: n.iconAssetPath,
                 size: 16,
                 color: n.color,
@@ -889,14 +1076,4 @@ Widget _buildLayeringList(GraphProvider provider) {
       );
     },
   );
-}
-
-// Helper per trovare l'indice visuale corretto nella lista globale partendo dalla filtrata
-int allAllNodesIndex(
-  List<GraphNode> all,
-  List<GraphNode> filtered,
-  int targetFilteredIndex,
-) {
-  final targetNode = filtered[targetFilteredIndex];
-  return all.indexOf(targetNode);
 }

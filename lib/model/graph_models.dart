@@ -1,9 +1,27 @@
 import 'package:flutter/material.dart';
 
 /// Enumeratore per gli strumenti della Toolbar
-enum ToolType { pointer, pan, node, container, edge, explorer }
+enum ToolType { pointer, pan, node, container, table, edge, explorer }
 
 enum BorderStyleType { solid, dashed }
+
+// I valori letti da YAML scritti a mano possono essere numeri o booleani
+// (es. `name: 2024`): per questo i fromMap li convertono in stringa.
+class GraphTableField {
+  final String name;
+  final String type;
+
+  const GraphTableField({required this.name, required this.type});
+
+  Map<String, dynamic> toMap() => {'name': name, 'type': type};
+
+  factory GraphTableField.fromMap(Map<dynamic, dynamic> map) {
+    return GraphTableField(
+      name: map['name']?.toString() ?? '',
+      type: map['type']?.toString() ?? '',
+    );
+  }
+}
 
 /// Modello per i Nodi (sia foglie che container)
 class GraphNode {
@@ -15,6 +33,9 @@ class GraphNode {
   final String? parentId;
   final bool isCollapsed;
   final bool isContainer;
+  final bool isTable;
+  final bool isTableExpanded;
+  final List<GraphTableField> tableFields;
   final IconData? icon;
   final String? iconAssetPath;
   final Color color;
@@ -26,6 +47,19 @@ class GraphNode {
 
   /// Dimensioni di default per un Container (Rettangolo 300x200)
   static const defaultContainerSize = Size(300, 200);
+  static const defaultTableSize = Size(260, 73);
+  static const tableCollapsedHeight = tableHeaderHeight + 3.0;
+  static const tableHeaderHeight = 42.0;
+  static const tableColumnHeaderHeight = 28.0;
+  static const tableFieldRowHeight = 30.0;
+  static const tableAddFieldRowHeight = 36.0;
+
+  static double tableExpandedHeight(int fieldCount) =>
+      tableHeaderHeight +
+      tableColumnHeaderHeight +
+      fieldCount * tableFieldRowHeight +
+      tableAddFieldRowHeight +
+      3.0;
 
   GraphNode({
     required this.id,
@@ -36,14 +70,24 @@ class GraphNode {
     this.parentId,
     this.isCollapsed = false,
     this.isContainer = false,
+    this.isTable = false,
+    this.isTableExpanded = true,
+    this.tableFields = const [],
     IconData? icon,
     this.iconAssetPath,
     this.color = Colors.grey,
     this.borderStyle = BorderStyleType.solid,
-  }) : icon = icon ?? (isContainer ? Icons.folder : Icons.widgets);
+  }) : icon =
+           icon ??
+           (isTable
+               ? Icons.table_chart_outlined
+               : isContainer
+               ? Icons.folder
+               : Icons.widgets);
 
   /// Metodo helper per creare una copia immutabile del nodo modificando solo alcuni campi
   GraphNode copyWith({
+    String? id,
     String? name,
     Offset? position,
     Size? size,
@@ -51,17 +95,19 @@ class GraphNode {
     String? parentId,
     bool? isCollapsed,
     bool? isContainer,
+    bool? isTable,
+    bool? isTableExpanded,
+    List<GraphTableField>? tableFields,
     IconData? icon,
     String? iconAssetPath,
     Color? color,
     BorderStyleType? borderStyle,
-    Map<String, dynamic>? metadata,
     bool clearParent = false,
     bool clearIcon = false,
     bool clearIconAsset = false,
   }) {
     return GraphNode(
-      id: id,
+      id: id ?? this.id,
       name: name ?? this.name,
       position: position ?? this.position,
       size: size ?? this.size,
@@ -69,6 +115,9 @@ class GraphNode {
       parentId: clearParent ? null : (parentId ?? this.parentId),
       isCollapsed: isCollapsed ?? this.isCollapsed,
       isContainer: isContainer ?? this.isContainer,
+      isTable: isTable ?? this.isTable,
+      isTableExpanded: isTableExpanded ?? this.isTableExpanded,
+      tableFields: tableFields ?? this.tableFields,
       icon: clearIcon ? null : (icon ?? this.icon),
       iconAssetPath: clearIconAsset
           ? null
@@ -90,6 +139,9 @@ class GraphNode {
       'parentId': parentId,
       'isCollapsed': isCollapsed,
       'isContainer': isContainer,
+      'isTable': isTable,
+      'isTableExpanded': isTableExpanded,
+      'tableFields': tableFields.map((field) => field.toMap()).toList(),
       'icon': icon != null
           ? {
               'codePoint': icon!.codePoint,
@@ -98,15 +150,15 @@ class GraphNode {
             }
           : null,
       'iconAssetPath': iconAssetPath,
-      'color': color.value,
+      'color': color.toARGB32(),
       'borderStyle': borderStyle.name,
     };
   }
 
   factory GraphNode.fromMap(Map<dynamic, dynamic> map) {
     return GraphNode(
-      id: map['id'],
-      name: map['name'],
+      id: map['id'].toString(),
+      name: map['name']?.toString() ?? '',
       position: Offset(
         (map['position']['dx'] as num).toDouble(),
         (map['position']['dy'] as num).toDouble(),
@@ -121,9 +173,16 @@ class GraphNode {
               (map['oldSize']['height'] as num).toDouble(),
             )
           : null,
-      parentId: map['parentId'],
+      parentId: map['parentId']?.toString(),
       isCollapsed: map['isCollapsed'] ?? false,
       isContainer: map['isContainer'] ?? false,
+      isTable: map['isTable'] ?? false,
+      isTableExpanded: map['isTableExpanded'] ?? true,
+      tableFields: (map['tableFields'] as List<dynamic>? ?? const [])
+          .map(
+            (field) => GraphTableField.fromMap(field as Map<dynamic, dynamic>),
+          )
+          .toList(),
       icon: map['icon'] != null
           ? IconData(
               map['icon']['codePoint'] as int,
@@ -166,6 +225,9 @@ class GraphEdge {
   });
 
   GraphEdge copyWith({
+    String? id,
+    String? sourceId,
+    String? targetId,
     String? label,
     Color? color,
     BorderStyleType? borderStyle,
@@ -173,9 +235,9 @@ class GraphEdge {
     bool? showTargetArrow,
   }) {
     return GraphEdge(
-      id: id,
-      sourceId: sourceId,
-      targetId: targetId,
+      id: id ?? this.id,
+      sourceId: sourceId ?? this.sourceId,
+      targetId: targetId ?? this.targetId,
       label: label ?? this.label,
       color: color ?? this.color,
       borderStyle: borderStyle ?? this.borderStyle,
@@ -190,7 +252,7 @@ class GraphEdge {
       'sourceId': sourceId,
       'targetId': targetId,
       'label': label,
-      'color': color.value,
+      'color': color.toARGB32(),
       'borderStyle': borderStyle.name,
       'showSourceArrow': showSourceArrow,
       'showTargetArrow': showTargetArrow,
@@ -199,10 +261,10 @@ class GraphEdge {
 
   factory GraphEdge.fromMap(Map<dynamic, dynamic> map) {
     return GraphEdge(
-      id: map['id'],
-      sourceId: map['sourceId'],
-      targetId: map['targetId'],
-      label: map['label'],
+      id: map['id'].toString(),
+      sourceId: map['sourceId'].toString(),
+      targetId: map['targetId'].toString(),
+      label: map['label']?.toString(),
       color: map['color'] != null
           ? Color(map['color'] as int)
           : Colors.blueGrey,

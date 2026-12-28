@@ -1,16 +1,6 @@
 import 'dart:math';
 import 'package:flutter/material.dart';
 
-class _AStarNode {
-  final Offset point;
-  double g = 0;
-  double h = 0;
-  _AStarNode? parent;
-
-  _AStarNode(this.point);
-  double get f => g + h;
-}
-
 class EdgeRoutingService {
   static const bool heavyCalculationEnabled = bool.fromEnvironment(
     'HEAVY_ARROW_CALCULATION',
@@ -25,7 +15,7 @@ class EdgeRoutingService {
     double laneOffset = 0.0, // === NUOVO: Definisce la "corsia" parallela ===
   }) {
     if (!heavyCalculationEnabled) {
-      return _calculateFallbackPath(source, target);
+      return fastPath(source, target);
     }
 
     final start = source.center;
@@ -49,107 +39,79 @@ class EdgeRoutingService {
     xs.addAll([minX, maxX]);
     ys.addAll([minY, maxY]);
 
-    final sortedX = xs.toList()..sort();
-    final sortedY = ys.toList()..sort();
-
-    List<_AStarNode> openList = [];
-    List<_AStarNode> closedList = [];
-
-    _AStarNode startNode = _AStarNode(start);
-    openList.add(startNode);
-
-    _AStarNode? targetNode;
-
-    while (openList.isNotEmpty) {
-      openList.sort((a, b) => a.f.compareTo(b.f));
-      _AStarNode current = openList.removeAt(0);
-      closedList.add(current);
-
-      if ((current.point.dx - end.dx).abs() < 1 &&
-          (current.point.dy - end.dy).abs() < 1) {
-        targetNode = current;
-        break;
-      }
-
-      List<Offset> neighbors = _getNeighbors(current.point, sortedX, sortedY);
-
-      for (var nextPoint in neighbors) {
-        if (closedList.any(
-          (n) =>
-              (n.point.dx - nextPoint.dx).abs() < 0.1 &&
-              (n.point.dy - nextPoint.dy).abs() < 0.1,
-        ))
-          continue;
-
-        // Controlla la collisione usando il margine base di sicurezza (non quello della corsia)
-        if (_segmentIntersectsObstacles(
-          current.point,
-          nextPoint,
-          obstacles,
-          margin,
-        ))
-          continue;
-
-        double tentativeG = current.g + (current.point - nextPoint).distance;
-
-        if (current.parent != null) {
-          final dir1 = (current.point - current.parent!.point).direction;
-          final dir2 = (nextPoint - current.point).direction;
-          if ((dir1 - dir2).abs() > 0.01) tentativeG += 10.0;
-        }
-
-        _AStarNode? neighborNode = openList
-            .where(
-              (n) =>
-                  (n.point.dx - nextPoint.dx).abs() < 0.1 &&
-                  (n.point.dy - nextPoint.dy).abs() < 0.1,
-            )
-            .firstOrNull;
-
-        if (neighborNode == null) {
-          neighborNode = _AStarNode(nextPoint)
-            ..g = tentativeG
-            ..h = (nextPoint - end).distance
-            ..parent = current;
-          openList.add(neighborNode);
-        } else if (tentativeG < neighborNode.g) {
-          neighborNode.g = tentativeG;
-          neighborNode.parent = current;
-        }
-      }
-    }
-
-    if (targetNode != null) {
-      List<Offset> path = [];
-      _AStarNode? curr = targetNode;
-      while (curr != null) {
-        path.add(curr.point);
-        curr = curr.parent;
-      }
-      return _simplifyPath(path.reversed.toList());
-    }
-
-    return _calculateFallbackPath(source, target);
+    final path = _findPath(
+      start,
+      end,
+      xs.toList()..sort(),
+      ys.toList()..sort(),
+      obstacles,
+      margin,
+    );
+    return path == null ? fastPath(source, target) : _simplifyPath(path);
   }
 
-  static List<Offset> _getNeighbors(
-    Offset p,
+  /// A* sulla griglia formata dalle coordinate [xs] e [ys] (ordinate).
+  static List<Offset>? _findPath(
+    Offset start,
+    Offset end,
     List<double> xs,
     List<double> ys,
+    List<Rect> obstacles,
+    double margin,
   ) {
-    List<Offset> neighbors = [];
-    int ix = xs.indexWhere((x) => (x - p.dx).abs() < 0.1);
-    int iy = ys.indexWhere((y) => (y - p.dy).abs() < 0.1);
+    final columns = xs.length;
+    Offset pointOf(int cell) => Offset(xs[cell % columns], ys[cell ~/ columns]);
 
-    if (ix == -1) ix = xs.indexWhere((x) => x > p.dx) - 1;
-    if (iy == -1) iy = ys.indexWhere((y) => y > p.dy) - 1;
+    final startCell = ys.indexOf(start.dy) * columns + xs.indexOf(start.dx);
+    final endCell = ys.indexOf(end.dy) * columns + xs.indexOf(end.dx);
 
-    if (ix > 0) neighbors.add(Offset(xs[ix - 1], p.dy));
-    if (ix < xs.length - 1 && ix != -1) neighbors.add(Offset(xs[ix + 1], p.dy));
-    if (iy > 0) neighbors.add(Offset(p.dx, ys[iy - 1]));
-    if (iy < ys.length - 1 && iy != -1) neighbors.add(Offset(p.dx, ys[iy + 1]));
+    final costs = <int, double>{startCell: 0};
+    final parents = <int, int>{};
+    final closed = <int>{};
+    final open = _MinHeap()..add(startCell, (end - start).distance);
 
-    return neighbors;
+    while (open.isNotEmpty) {
+      final current = open.removeFirst();
+      if (current == endCell) {
+        final path = [pointOf(current)];
+        for (int? c = parents[current]; c != null; c = parents[c]) {
+          path.add(pointOf(c));
+        }
+        return path.reversed.toList();
+      }
+      if (!closed.add(current)) continue;
+
+      final x = current % columns;
+      final y = current ~/ columns;
+      final point = pointOf(current);
+      final parent = parents[current];
+
+      for (final next in [
+        if (x > 0) current - 1,
+        if (x < columns - 1) current + 1,
+        if (y > 0) current - columns,
+        if (y < ys.length - 1) current + columns,
+      ]) {
+        if (closed.contains(next)) continue;
+
+        // Collisioni con il margine base di sicurezza, non quello della corsia
+        final nextPoint = pointOf(next);
+        if (_segmentIntersectsObstacles(point, nextPoint, obstacles, margin)) {
+          continue;
+        }
+
+        var cost = costs[current]! + (point - nextPoint).distance;
+        // Ogni curva ha un costo, per preferire i percorsi più dritti
+        if (parent != null && next - current != current - parent) cost += 10.0;
+
+        if (cost < (costs[next] ?? double.infinity)) {
+          costs[next] = cost;
+          parents[next] = current;
+          open.add(next, cost + (nextPoint - end).distance);
+        }
+      }
+    }
+    return null;
   }
 
   static bool _segmentIntersectsObstacles(
@@ -214,7 +176,7 @@ class EdgeRoutingService {
     return simplified;
   }
 
-  static List<Offset> _calculateFallbackPath(Rect source, Rect target) {
+  static List<Offset> fastPath(Rect source, Rect target) {
     return [
       source.center,
       Offset(source.center.dx, target.center.dy),
@@ -265,5 +227,54 @@ class EdgeRoutingService {
       }
     }
     return false;
+  }
+}
+
+/// Coda di priorità minima per l'A*.
+class _MinHeap {
+  final List<({int cell, double priority})> _items = [];
+
+  bool get isNotEmpty => _items.isNotEmpty;
+
+  void add(int cell, double priority) {
+    _items.add((cell: cell, priority: priority));
+    var i = _items.length - 1;
+    while (i > 0) {
+      final parent = (i - 1) ~/ 2;
+      if (_items[parent].priority <= _items[i].priority) break;
+      _swap(i, parent);
+      i = parent;
+    }
+  }
+
+  int removeFirst() {
+    final first = _items.first.cell;
+    final last = _items.removeLast();
+    if (_items.isEmpty) return first;
+
+    _items[0] = last;
+    var i = 0;
+    while (true) {
+      final left = 2 * i + 1;
+      final right = left + 1;
+      var smallest = i;
+      if (left < _items.length &&
+          _items[left].priority < _items[smallest].priority) {
+        smallest = left;
+      }
+      if (right < _items.length &&
+          _items[right].priority < _items[smallest].priority) {
+        smallest = right;
+      }
+      if (smallest == i) return first;
+      _swap(i, smallest);
+      i = smallest;
+    }
+  }
+
+  void _swap(int a, int b) {
+    final item = _items[a];
+    _items[a] = _items[b];
+    _items[b] = item;
   }
 }

@@ -5,10 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../model/graph_models.dart';
 import '../provider/graph_provider.dart';
-import 'edge_routing_service.dart';
+import 'edge_drawing.dart';
 
 class PngExportService {
   static const double _padding = 60.0;
+
+  // Oltre questi limiti la creazione dell'immagine fallisce su molte GPU
+  static const double _maxSide = 16000;
+  static const double _maxPixels = 100e6;
 
   /// Crea un PNG renderizzando manualmente nodi ed archi su un Canvas.
   /// Questo evita i limiti di memoria del RepaintBoundary su canvas giganti.
@@ -44,6 +48,13 @@ class PngExportService {
       maxY + _padding,
     );
 
+    // I grafi enormi vengono esportati a risoluzione ridotta
+    pixelRatio = [
+      pixelRatio,
+      _maxSide / contentRect.longestSide,
+      sqrt(_maxPixels / (contentRect.width * contentRect.height)),
+    ].reduce(min);
+
     final width = contentRect.width * pixelRatio;
     final height = contentRect.height * pixelRatio;
 
@@ -68,7 +79,7 @@ class PngExportService {
     }
 
     // 4. Poi gli Edges (sopra i container, sotto i nodi normali)
-    _drawEdges(canvas, provider, edges, nodes);
+    _drawEdges(canvas, provider, edges);
 
     // 5. Infine i nodi normali (e i container collassati)
     for (final node in nodes.where((n) => !n.isContainer || n.isCollapsed)) {
@@ -117,16 +128,25 @@ class PngExportService {
       ..style = PaintingStyle.stroke;
 
     if (node.borderStyle == BorderStyleType.dashed) {
-      _drawDashedRRect(canvas, rrect, borderPaint);
+      canvas.drawPath(
+        EdgeDrawing.dashed(Path()..addRRect(rrect), 5, 3),
+        borderPaint,
+      );
     } else {
       canvas.drawRRect(rrect, borderPaint);
+    }
+
+    if (node.isTable) {
+      _drawTable(canvas, node);
+      return;
     }
 
     // Icona del nodo (Material oppure SVG selezionata)
     await _drawNodeIcon(canvas, node, svgPictureCache);
 
     // Text
-    final showTextBelow = !node.isContainer || node.isCollapsed;
+    final showTextBelow =
+        !node.isTable && (!node.isContainer || node.isCollapsed);
     final namePainter = TextPainter(
       text: TextSpan(
         text: node.name,
@@ -142,7 +162,7 @@ class PngExportService {
 
     if (showTextBelow) {
       namePainter.layout(maxWidth: node.size.width + 60);
-      var shift = (GraphNode.defaultNodeSize.width - namePainter.width) / 2;
+      final shift = (node.size.width - namePainter.width) / 2;
       namePainter.paint(
         canvas,
         Offset(
@@ -157,6 +177,114 @@ class PngExportService {
         Offset(node.position.dx + 40, node.position.dy + 12),
       );
     }
+  }
+
+  static void _drawTable(Canvas canvas, GraphNode node) {
+    final left = node.position.dx;
+    final top = node.position.dy;
+    final width = node.size.width;
+    final headerRect = Rect.fromLTWH(
+      left,
+      top,
+      width,
+      GraphNode.tableHeaderHeight,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndCorners(
+        headerRect,
+        topLeft: const Radius.circular(14),
+        topRight: const Radius.circular(14),
+      ),
+      Paint()..color = node.color.withValues(alpha: 0.12),
+    );
+    _drawTableText(
+      canvas,
+      node.name,
+      Offset(left + 12, top + 13),
+      width - 48,
+      bold: true,
+    );
+
+    if (!node.isTableExpanded) return;
+
+    var rowTop = top + GraphNode.tableHeaderHeight;
+    final dividerX = left + width * 0.6;
+    final columnHeaderRect = Rect.fromLTWH(
+      left,
+      rowTop,
+      width,
+      GraphNode.tableColumnHeaderHeight,
+    );
+    canvas.drawRect(columnHeaderRect, Paint()..color = const Color(0xFFF5F5F5));
+    _drawTableText(
+      canvas,
+      'Name',
+      Offset(left + 10, rowTop + 7),
+      dividerX - left - 16,
+      bold: true,
+    );
+    _drawTableText(
+      canvas,
+      'Type',
+      Offset(dividerX + 8, rowTop + 7),
+      left + width - dividerX - 12,
+      bold: true,
+    );
+    canvas.drawLine(
+      Offset(dividerX, rowTop),
+      Offset(dividerX, rowTop + GraphNode.tableColumnHeaderHeight),
+      Paint()..color = const Color(0xFFE0E0E0),
+    );
+    rowTop += GraphNode.tableColumnHeaderHeight;
+
+    for (final field in node.tableFields) {
+      _drawTableText(
+        canvas,
+        field.name,
+        Offset(left + 10, rowTop + 8),
+        dividerX - left - 16,
+      );
+      _drawTableText(
+        canvas,
+        field.type,
+        Offset(dividerX + 8, rowTop + 8),
+        left + width - dividerX - 12,
+      );
+      canvas.drawLine(
+        Offset(dividerX, rowTop),
+        Offset(dividerX, rowTop + GraphNode.tableFieldRowHeight),
+        Paint()..color = const Color(0xFFE0E0E0),
+      );
+      rowTop += GraphNode.tableFieldRowHeight;
+      canvas.drawLine(
+        Offset(left, rowTop),
+        Offset(left + width, rowTop),
+        Paint()..color = const Color(0xFFE0E0E0),
+      );
+    }
+  }
+
+  static void _drawTableText(
+    Canvas canvas,
+    String text,
+    Offset offset,
+    double maxWidth, {
+    bool bold = false,
+  }) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: Colors.black87,
+          fontSize: 12,
+          fontWeight: bold ? FontWeight.w600 : FontWeight.normal,
+        ),
+      ),
+      maxLines: 1,
+      ellipsis: '...',
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: maxWidth);
+    painter.paint(canvas, offset);
   }
 
   static Future<void> _drawNodeIcon(
@@ -245,317 +373,19 @@ class PngExportService {
     Canvas canvas,
     GraphProvider provider,
     List<AggregatedEdge> edges,
-    List<GraphNode> visibleNodes,
   ) {
-    final Map<String, List<String>> nodePorts = {};
-
-    for (var edge in edges) {
-      nodePorts.putIfAbsent(edge.sourceId, () => []).add(edge.id);
-      nodePorts.putIfAbsent(edge.targetId, () => []).add(edge.id);
-    }
-
-    for (var edge in edges) {
-      final source = visibleNodes.firstWhere(
-        (n) => n.id == edge.sourceId,
-        orElse: () => visibleNodes.first,
-      );
-      final target = visibleNodes.firstWhere(
-        (n) => n.id == edge.targetId,
-        orElse: () => visibleNodes.first,
-      );
-
-      if (source.id == target.id) continue;
-
-      final sRect = Rect.fromLTWH(
-        source.position.dx,
-        source.position.dy,
-        source.size.width,
-        source.size.height,
-      );
-      final tRect = Rect.fromLTWH(
-        target.position.dx,
-        target.position.dy,
-        target.size.width,
-        target.size.height,
-      );
-
-      final sourceIndex = nodePorts[source.id]!.indexOf(edge.id);
-      final sourceTotal = nodePorts[source.id]!.length;
-      final targetIndex = nodePorts[target.id]!.indexOf(edge.id);
-      final targetTotal = nodePorts[target.id]!.length;
-
-      final dx = tRect.center.dx - sRect.center.dx;
-      final dy = tRect.center.dy - sRect.center.dy;
-
-      Offset sOffset = Offset.zero;
-      Offset tOffset = Offset.zero;
-      const double minStep = 20.0;
-
-      if (dx.abs() > dy.abs()) {
-        if (sourceTotal > 1) {
-          final step = ((source.size.height * 0.7) / (sourceTotal - 1)).clamp(
-            minStep,
-            25.0,
-          );
-          sOffset = Offset(0, (sourceIndex - (sourceTotal - 1) / 2) * step);
-        }
-        if (targetTotal > 1) {
-          final step = ((target.size.height * 0.7) / (targetTotal - 1)).clamp(
-            minStep,
-            25.0,
-          );
-          tOffset = Offset(0, (targetIndex - (targetTotal - 1) / 2) * step);
-        }
-      } else {
-        if (sourceTotal > 1) {
-          final step = ((source.size.width * 0.7) / (sourceTotal - 1)).clamp(
-            minStep,
-            25.0,
-          );
-          sOffset = Offset((sourceIndex - (sourceTotal - 1) / 2) * step, 0);
-        }
-        if (targetTotal > 1) {
-          final step = ((target.size.width * 0.7) / (targetTotal - 1)).clamp(
-            minStep,
-            25.0,
-          );
-          tOffset = Offset((targetIndex - (targetTotal - 1) / 2) * step, 0);
-        }
-      }
-
-      final virtualSRect = sRect.shift(sOffset);
-      final virtualTRect = tRect.shift(tOffset);
-      final int globalIndex = edges.indexOf(edge);
-      final double laneOffset = (globalIndex % 6) * 20.0;
-
-      List<Rect> obstacles = [];
-      for (var node in visibleNodes) {
-        if (node.id == source.id || node.id == target.id) continue;
-        if (node.isContainer &&
-            (provider.isAncestor(node.id, source.id) ||
-                provider.isAncestor(node.id, target.id)))
-          continue;
-        obstacles.add(
-          Rect.fromLTWH(
-            node.position.dx,
-            node.position.dy,
-            node.size.width,
-            node.size.height,
-          ),
-        );
-      }
-
-      Path path = EdgeRoutingService.calculateOrthogonalPath(
-        virtualSRect,
-        virtualTRect,
-        obstacles: obstacles,
-        laneOffset: laneOffset,
-      );
-
-      // Shorten path
-      path = _shortenPathToRect(path, tRect);
-      path = _shortenPathFromSource(path, sRect);
-
-      final paint = Paint()
-        ..color = edge.color
-        ..strokeWidth = edge.count > 1 ? 3.0 : 2.0
-        ..style = PaintingStyle.stroke
-        ..strokeCap = StrokeCap.round;
-
-      if (edge.borderStyle == BorderStyleType.dashed) {
-        canvas.drawPath(_createDashedPath(path, 6.0, 4.0), paint);
-      } else {
-        canvas.drawPath(path, paint);
-      }
-
-      if (edge.showTargetArrow)
-        _drawArrowhead(canvas, path, edge.color, atEnd: true);
-      if (edge.showSourceArrow)
-        _drawArrowhead(canvas, path, edge.color, atEnd: false);
-
-      // Label
-      if (edge.label != null && edge.label!.isNotEmpty) {
-        _drawEdgeLabel(canvas, path, edge.label!, edge.color);
-      }
-    }
-  }
-
-  static void _drawEdgeLabel(
-    Canvas canvas,
-    Path path,
-    String text,
-    Color color,
-  ) {
-    final metrics = path.computeMetrics().toList();
-    if (metrics.isEmpty) return;
-
-    double totalLength = metrics.fold(0.0, (sum, m) => sum + m.length);
-    double halfLength = totalLength / 2;
-
-    ui.Tangent? tangent;
-    double currentLen = 0;
-    for (var m in metrics) {
-      if (currentLen + m.length >= halfLength) {
-        tangent = m.getTangentForOffset(halfLength - currentLen);
-        break;
-      }
-      currentLen += m.length;
-    }
-
-    if (tangent == null) return;
-
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.bold,
-          backgroundColor: Colors.white.withOpacity(0.8),
+    for (final edge in edges) {
+      final points = provider.getEdgePath(edge);
+      if (points.isEmpty) continue;
+      EdgeDrawing.paint(
+        canvas,
+        edge,
+        EdgeDrawing.trim(
+          points,
+          EdgeDrawing.rectOf(provider.nodesMap[edge.sourceId]!),
+          EdgeDrawing.rectOf(provider.nodesMap[edge.targetId]!),
         ),
-      ),
-      textDirection: TextDirection.ltr,
-    );
-    textPainter.layout();
-
-    final offset = Offset(
-      tangent.position.dx - textPainter.width / 2,
-      tangent.position.dy - textPainter.height / 2,
-    );
-
-    textPainter.paint(canvas, offset);
-  }
-
-  // --- Helper Methods (Copied from EdgePainter for independence) ---
-
-  static void _drawDashedRRect(Canvas canvas, RRect rrect, Paint paint) {
-    final Path path = Path()..addRRect(rrect);
-    final Path dashedPath = Path();
-    for (final ui.PathMetric metric in path.computeMetrics()) {
-      double distance = 0.0;
-      while (distance < metric.length) {
-        dashedPath.addPath(
-          metric.extractPath(distance, distance + 5.0),
-          Offset.zero,
-        );
-        distance += 5.0 + 3.0;
-      }
-    }
-    canvas.drawPath(dashedPath, paint);
-  }
-
-  static Path _createDashedPath(
-    Path source,
-    double dashWidth,
-    double dashSpace,
-  ) {
-    final Path dashedPath = Path();
-    for (final ui.PathMetric metric in source.computeMetrics()) {
-      double distance = 0.0;
-      while (distance < metric.length) {
-        dashedPath.addPath(
-          metric.extractPath(distance, distance + dashWidth),
-          Offset.zero,
-        );
-        distance += dashWidth + dashSpace;
-      }
-    }
-    return dashedPath;
-  }
-
-  static void _drawArrowhead(
-    Canvas canvas,
-    Path path,
-    Color color, {
-    bool atEnd = true,
-  }) {
-    final metrics = path.computeMetrics().toList();
-    if (metrics.isEmpty) return;
-    final metric = atEnd ? metrics.last : metrics.first;
-    final offset = atEnd ? metric.length : 0.0;
-    final tangent = metric.getTangentForOffset(offset);
-    if (tangent == null) return;
-    final dx = atEnd ? tangent.vector.dx : -tangent.vector.dx;
-    final dy = atEnd ? tangent.vector.dy : -tangent.vector.dy;
-    final angle = atan2(dy, dx);
-    const arrowSize = 12.0;
-    final arrowPath = Path()
-      ..moveTo(tangent.position.dx, tangent.position.dy)
-      ..lineTo(
-        tangent.position.dx - arrowSize * cos(angle - pi / 6),
-        tangent.position.dy - arrowSize * sin(angle - pi / 6),
-      )
-      ..lineTo(
-        tangent.position.dx - arrowSize * cos(angle + pi / 6),
-        tangent.position.dy - arrowSize * sin(angle + pi / 6),
-      )
-      ..close();
-    canvas.drawPath(
-      arrowPath,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.fill,
-    );
-  }
-
-  static Path _shortenPathToRect(Path originalPath, Rect targetRect) {
-    final metrics = originalPath.computeMetrics().toList();
-    if (metrics.isEmpty) return originalPath;
-    final lastMetric = metrics.last;
-    final endTangent = lastMetric.getTangentForOffset(lastMetric.length);
-    if (endTangent == null || !targetRect.contains(endTangent.position))
-      return originalPath;
-    double low = 0, high = lastMetric.length, targetOffset = lastMetric.length;
-    for (int i = 0; i < 12; i++) {
-      double mid = (low + high) / 2;
-      final tangent = lastMetric.getTangentForOffset(mid);
-      if (tangent != null && targetRect.contains(tangent.position)) {
-        high = mid;
-        targetOffset = mid;
-      } else {
-        low = mid;
-      }
-    }
-    final newPath = Path();
-    for (int i = 0; i < metrics.length - 1; i++) {
-      newPath.addPath(
-        metrics[i].extractPath(0, metrics[i].length),
-        Offset.zero,
       );
     }
-    newPath.addPath(lastMetric.extractPath(0, targetOffset), Offset.zero);
-    return newPath;
-  }
-
-  static Path _shortenPathFromSource(Path originalPath, Rect sourceRect) {
-    final metrics = originalPath.computeMetrics().toList();
-    if (metrics.isEmpty) return originalPath;
-    final firstMetric = metrics.first;
-    final startTangent = firstMetric.getTangentForOffset(0);
-    if (startTangent == null || !sourceRect.contains(startTangent.position))
-      return originalPath;
-    double low = 0, high = firstMetric.length, targetOffset = 0;
-    for (int i = 0; i < 12; i++) {
-      double mid = (low + high) / 2;
-      final tangent = firstMetric.getTangentForOffset(mid);
-      if (tangent != null && sourceRect.contains(tangent.position)) {
-        low = mid;
-      } else {
-        high = mid;
-        targetOffset = mid;
-      }
-    }
-    final newPath = Path();
-    newPath.addPath(
-      firstMetric.extractPath(targetOffset, firstMetric.length),
-      Offset.zero,
-    );
-    for (int i = 1; i < metrics.length; i++) {
-      newPath.addPath(
-        metrics[i].extractPath(0, metrics[i].length),
-        Offset.zero,
-      );
-    }
-    return newPath;
   }
 }
